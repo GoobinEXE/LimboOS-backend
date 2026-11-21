@@ -44,6 +44,14 @@
           "destination": "/index.html"
         },
         {
+          "source": "/oraculo",
+          "destination": "/index.html"
+        },
+        {
+          "source": "/oraculo/**",
+          "destination": "/index.html"
+        },
+        {
           "source": "/convite/**",
           "function": {
             "functionId": "invitePage",
@@ -62,7 +70,7 @@
           ]
         },
         {
-          "source": "/@(admin|convite|terminal){,/**}",
+          "source": "/@(admin|convite|terminal|oraculo){,/**}",
           "headers": [
             {
               "key": "X-Robots-Tag",
@@ -80,7 +88,7 @@
           ]
         },
         {
-          "source": "/@(admin|terminal){,/**}",
+          "source": "/@(admin|terminal|oraculo){,/**}",
           "headers": [
             {
               "key": "Cache-Control",

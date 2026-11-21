@@ -94,6 +94,23 @@ service firebase.storage {
         && (request.resource == null || isImageUpload());
     }
 
+    // Documentos do Oráculo (PDF, Markdown, texto): só dono e co-mestres acessam diretamente;
+    // jogadores recebem URL assinada via Cloud Function apenas após a revelação da ficha.
+    match /workspaces/{ws}/oracle/{allPaths=**} {
+      allow read: if isOwner(ws) || isMember(ws);
+      allow write: if (isOwner(ws) || isMember(ws))
+        && (
+          request.resource == null
+          || (
+            request.resource.size < 25 * 1024 * 1024
+            && (
+              request.resource.contentType == 'application/pdf'
+              || request.resource.contentType.matches('text/.*')
+            )
+          )
+        );
+    }
+
     // Legado: leitura para conferência, sem escrita.
     match /{legacyRoot}/{allPaths=**} {
       allow read: if isLegacyAdmin()

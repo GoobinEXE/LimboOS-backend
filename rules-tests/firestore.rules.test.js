@@ -125,6 +125,13 @@ before(async () => {
     await put(`${WA}/groups/g-x/messages/msg1`, { senderId: 'npc', text: 'oi' });
 
     await put(`${WA}/jukeboxTracks/t-g`, { campaignIds: [], global: true, title: 'trilha' });
+    await put(`${WA}/oracleTemplates/tpl-x`, { campaignIds: ['X'], global: false, name: 'Oráculo X' });
+    await put(`${WA}/oracleTemplates/tpl-y`, { campaignIds: ['Y'], global: false, name: 'Oráculo Y' });
+    await put(`${WA}/oracleTemplates/tpl-g`, { campaignIds: [], global: true, name: 'Oráculo Global' });
+    await put(`${WA}/oracleSessions/sess-x`, { campaignId: 'X', title: 'Sessão X' });
+    await put(`${WA}/oracleSessions/sess-y`, { campaignId: 'Y', title: 'Sessão Y' });
+    await put(`${WA}/oracleSessions/sess-lib`, { campaignId: null, title: 'Sessão Avulsa' });
+    await put('oracleCodes/codehash1', { wsId: A, sessionId: 'sess-x', slotCode: 'ORC-AAAA' });
 
     await put(`users/${PLAYER}/characters/chX`, {
       codinome: 'Agente X', workspaceId: A, campaignId: 'X', unlockedCampaigns: ['X'],
@@ -538,5 +545,51 @@ describe('push: aparelhos, preferências e histórico', () => {
     await assertFails(list(A, `${WA}/pushLog`));
     await assertFails(list(A, `${WA}/scheduledPushes`));
     await assertFails(setDoc(doc(db(A), `${WA}/scheduledPushes/s1`), { title: 'x' }));
+  });
+});
+
+describe('oráculo: templates, sessões e códigos', () => {
+  test('dono A lê e escreve templates da pasta; lê sessões mas não escreve direto', async () => {
+    await assertSucceeds(get(A, `${WA}/oracleTemplates/tpl-x`));
+    await assertSucceeds(setDoc(doc(db(A), `${WA}/oracleTemplates/tpl-new`), {
+      campaignIds: ['X'], global: false, name: 'Novo',
+    }));
+    await assertSucceeds(get(A, `${WA}/oracleSessions/sess-x`));
+    await assertSucceeds(list(A, `${WA}/oracleSessions`));
+    await assertFails(setDoc(doc(db(A), `${WA}/oracleSessions/forjada`), { campaignId: 'X' }));
+    await assertFails(updateDoc(doc(db(A), `${WA}/oracleSessions/sess-x`), { resolved: true }));
+  });
+
+  test('co-mestre lê e cria templates só nas próprias campanhas e lê apenas sessões da campanha X', async () => {
+    await assertSucceeds(get(COGM, `${WA}/oracleTemplates/tpl-x`));
+    await assertSucceeds(get(COGM, `${WA}/oracleTemplates/tpl-g`));
+    await assertFails(get(COGM, `${WA}/oracleTemplates/tpl-y`));
+    await assertSucceeds(setDoc(doc(db(COGM), `${WA}/oracleTemplates/tpl-cogm`), {
+      campaignIds: ['X'], global: false, name: 'CoGM',
+    }));
+    await assertFails(setDoc(doc(db(COGM), `${WA}/oracleTemplates/tpl-cogm-g`), {
+      campaignIds: [], global: true, name: 'Global CoGM',
+    }));
+    await assertFails(setDoc(doc(db(COGM), `${WA}/oracleTemplates/tpl-cogm-y`), {
+      campaignIds: ['Y'], global: false, name: 'Outra',
+    }));
+
+    await assertSucceeds(get(COGM, `${WA}/oracleSessions/sess-x`));
+    await assertFails(get(COGM, `${WA}/oracleSessions/sess-y`));
+    await assertFails(get(COGM, `${WA}/oracleSessions/sess-lib`));
+  });
+
+  test('outro dono B, jogador, platformAdmin e anônimo não acessam templates, sessões ou códigos', async () => {
+    await assertFails(get(B, `${WA}/oracleTemplates/tpl-x`));
+    await assertFails(list(B, `${WA}/oracleSessions`));
+    await assertFails(get(PLAYER, `${WA}/oracleTemplates/tpl-g`));
+    await assertFails(get(PLAYER, `${WA}/oracleSessions/sess-x`));
+    await assertFails(get('platform', `${WA}/oracleSessions/sess-x`));
+    await assertFails(get('anon', `${WA}/oracleSessions/sess-x`));
+
+    await assertFails(get(A, 'oracleCodes/codehash1'));
+    await assertFails(get(PLAYER, 'oracleCodes/codehash1'));
+    await assertFails(get('anon', 'oracleCodes/codehash1'));
+    await assertFails(setDoc(doc(db(A), 'oracleCodes/forjado'), { wsId: A }));
   });
 });

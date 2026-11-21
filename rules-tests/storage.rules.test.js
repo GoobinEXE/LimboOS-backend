@@ -51,6 +51,7 @@ before(async () => {
     await uploadBytes(ref(s, `workspaces/${A}/campaigns/X/media/audio/x.mp3`), audio, { contentType: 'audio/mpeg' });
     await uploadBytes(ref(s, `workspaces/${A}/campaigns/Y/media/audio/y.mp3`), audio, { contentType: 'audio/mpeg' });
     await uploadBytes(ref(s, `workspaces/${A}/npcAvatars/npc.png`), audio, { contentType: 'image/png' });
+    await uploadBytes(ref(s, `workspaces/${A}/oracle/tpl1/ficha.pdf`), audio, { contentType: 'application/pdf' });
     await uploadBytes(ref(s, 'media/audio/legado.mp3'), audio, { contentType: 'audio/mpeg' });
   });
 });
@@ -81,6 +82,16 @@ describe('storage multi-tenant', () => {
   test('jogador lê avatar de NPC da pasta, não a mídia', async () => {
     await assertSucceeds(read(PLAYER, `workspaces/${A}/npcAvatars/npc.png`));
     await assertFails(read(PLAYER, `workspaces/${A}/campaigns/X/media/audio/x.mp3`));
+  });
+  test('oráculo: dono e co-mestre sobem PDF/MD; jogador, dono B e executáveis são bloqueados', async () => {
+    await assertSucceeds(put(A, `workspaces/${A}/oracle/tpl1/nova.pdf`, 'application/pdf'));
+    await assertSucceeds(put(COGM, `workspaces/${A}/oracle/tpl1/ficha.md`, 'text/markdown'));
+    await assertSucceeds(read(A, `workspaces/${A}/oracle/tpl1/ficha.pdf`));
+    await assertSucceeds(read(COGM, `workspaces/${A}/oracle/tpl1/ficha.pdf`));
+    await assertFails(read(PLAYER, `workspaces/${A}/oracle/tpl1/ficha.pdf`));
+    await assertFails(read(B, `workspaces/${A}/oracle/tpl1/ficha.pdf`));
+    await assertFails(put(B, `workspaces/${A}/oracle/tpl1/b.pdf`, 'application/pdf'));
+    await assertFails(put(A, `workspaces/${A}/oracle/tpl1/bad.exe`, 'application/x-msdownload'));
   });
   test('legado: claim admin lê, ninguém escreve', async () => {
     await assertSucceeds(read('legacy', 'media/audio/legado.mp3'));

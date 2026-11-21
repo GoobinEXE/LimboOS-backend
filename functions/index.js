@@ -8,6 +8,7 @@ const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestor
 const functionsV1 = require('firebase-functions/v1');
 const { sendToUser, logPush } = require('./push');
 const { createInvitePageHandler } = require('./invitePage');
+const { createOracleFunctions } = require('./oracle');
 
 initializeApp();
 
@@ -1704,4 +1705,17 @@ exports.dispatchScheduledPushes = onSchedule(
       }
     }));
   },
+);
+
+Object.assign(
+  exports,
+  createOracleFunctions({
+    REGION,
+    assertGm,
+    accessCoversCampaign,
+    requireId,
+    isId,
+    hashToken,
+    workspaceLog,
+  }),
 );

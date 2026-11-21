@@ -359,6 +359,18 @@ service cloud.firestore {
         allow update: if isOwner(ws) || cogmUpdatesList(ws);
         allow delete: if isOwner(ws) || cogmDeletesList(ws);
       }
+      match /oracleTemplates/{id} {
+        allow read: if isOwner(ws) || cogmReadsList(ws, resource.data);
+        allow create: if isOwner(ws) || cogmCreatesList(ws);
+        allow update: if isOwner(ws) || cogmUpdatesList(ws);
+        allow delete: if isOwner(ws) || cogmDeletesList(ws);
+      }
+
+      // Sessões do sistema do Oráculo: mestre lê no escopo da campanha; escritas só por Functions.
+      match /oracleSessions/{sessionId} {
+        allow read: if isOwner(ws) || cogmReadsSingle(ws, resource.data);
+        allow write: if false;
+      }
 
       // Biblioteca com escopo por campanha única. Jogador lê mídia só via Functions.
       match /mediaAssets/{id} {
@@ -415,6 +427,11 @@ service cloud.firestore {
 
     // Convites: só Cloud Functions leem e escrevem.
     match /invites/{inviteId} {
+      allow read, write: if false;
+    }
+
+    // Índice de códigos do Oráculo: só Cloud Functions leem e escrevem.
+    match /oracleCodes/{codeHash} {
       allow read, write: if false;
     }
 
