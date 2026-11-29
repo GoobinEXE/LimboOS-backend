@@ -52,6 +52,18 @@
           "destination": "/index.html"
         },
         {
+          "source": "/termos",
+          "destination": "/index.html"
+        },
+        {
+          "source": "/privacidade",
+          "destination": "/index.html"
+        },
+        {
+          "source": "/conta/**",
+          "destination": "/index.html"
+        },
+        {
           "source": "/convite/**",
           "function": {
             "functionId": "invitePage",
@@ -70,7 +82,7 @@
           ]
         },
         {
-          "source": "/@(admin|convite|terminal|oraculo){,/**}",
+          "source": "/@(admin|convite|terminal|oraculo|conta){,/**}",
           "headers": [
             {
               "key": "X-Robots-Tag",
@@ -93,6 +105,19 @@
             {
               "key": "Cache-Control",
               "value": "no-cache"
+            }
+          ]
+        },
+        {
+          "source": "/conta/**",
+          "headers": [
+            {
+              "key": "Referrer-Policy",
+              "value": "no-referrer"
+            },
+            {
+              "key": "Cache-Control",
+              "value": "no-store"
             }
           ]
         },
@@ -153,7 +178,7 @@
             },
             {
               "key": "Content-Security-Policy",
-              "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com https://*.firebaseapp.com https://www.youtube.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src https://open.spotify.com https://www.youtube.com https://youtube.com https://accounts.google.com https://apis.google.com https://*.firebaseapp.com; connect-src 'self' https://apis.google.com https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://*.cloudfunctions.net wss://*.firebaseio.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseinstallations.googleapis.com https://firebasestorage.googleapis.com https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
+              "value": "default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://*.googleapis.com https://*.gstatic.com https://*.firebaseio.com https://*.firebaseapp.com https://www.youtube.com; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src 'self' https://open.spotify.com https://www.youtube.com https://youtube.com https://accounts.google.com https://apis.google.com https://*.firebaseapp.com https://firebasestorage.googleapis.com https://*.firebasestorage.app; connect-src 'self' https://apis.google.com https://*.googleapis.com https://*.firebaseio.com https://*.firebaseapp.com https://*.cloudfunctions.net wss://*.firebaseio.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseinstallations.googleapis.com https://firebasestorage.googleapis.com https://www.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://api.pwnedpasswords.com; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
             },
             {
               "key": "Permissions-Policy",

@@ -475,6 +475,13 @@ service cloud.firestore {
           && request.resource.data.get('badge', 0) == 0;
       }
 
+      // Histórico de aceites dos Termos e da Política (Function acceptLegalTerms).
+      // O campo users/{uid}.legal também só é escrito pela Function.
+      match /legalAcceptances/{acceptanceId} {
+        allow read: if isSelf(userId);
+        allow write: if false;
+      }
+
       // Índice "pastas compartilhadas comigo", escrito por Cloud Functions.
       match /memberships/{wsId} {
         allow read: if isSelf(userId);

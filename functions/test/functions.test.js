@@ -343,6 +343,44 @@ describe('admin da plataforma', () => {
   });
 });
 
+describe('aceite dos termos', () => {
+  const VERSIONS = { termsVersion: '2026-11-28', privacyVersion: '2026-11-28' };
+
+  test('exige login, versão atual e confirmação de idade', async () => {
+    await expectCode(call(fns.acceptLegalTerms, null, { ...VERSIONS, ageConfirmed: true }), 'unauthenticated');
+    await expectCode(
+      call(fns.acceptLegalTerms, PLAYER, { termsVersion: '2000-01-01', privacyVersion: VERSIONS.privacyVersion, ageConfirmed: true }),
+      'failed-precondition',
+    );
+    await expectCode(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ageConfirmed: false }), 'invalid-argument');
+  });
+
+  test('grava o aceite e o histórico', async () => {
+    await call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ageConfirmed: true }, { firebase: { sign_in_provider: 'password' } });
+    const user = (await db.doc(`users/${PLAYER}`).get()).data();
+    assert.equal(user.legal.termsVersion, VERSIONS.termsVersion);
+    assert.equal(user.legal.privacyVersion, VERSIONS.privacyVersion);
+    assert.equal(user.legal.ageConfirmed, true);
+    assert.equal(user.legal.method, 'password');
+    assert.ok(user.legal.acceptedAt);
+    assert.equal(user.masterName, 'jogador', 'não mexe no perfil existente');
+    const history = await db.collection(`users/${PLAYER}/legalAcceptances`).get();
+    assert.equal(history.size, 1);
+  });
+
+  test('cria o perfil de conta recém-criada antes do trigger', async () => {
+    await call(fns.acceptLegalTerms, 'recemCriado', { ...VERSIONS, ageConfirmed: true, displayName: '  Nova Agente  ' }, { email: 'nova@exemplo.com' });
+    const user = (await db.doc('users/recemCriado').get()).data();
+    assert.equal(user.email, 'nova@exemplo.com');
+    assert.equal(user.masterName, 'Nova Agente');
+    assert.equal(user.legal.termsVersion, VERSIONS.termsVersion);
+  });
+
+  test('conta suspensa não aceita', async () => {
+    await expectCode(call(fns.acceptLegalTerms, 'suspenso', { ...VERSIONS, ageConfirmed: true }), 'permission-denied');
+  });
+});
+
 describe('triggers de consistência', () => {
   test('syncAccountToRosters copia nome e último acesso para o roster', async () => {
     await joinPlayer();

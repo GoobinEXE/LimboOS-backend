@@ -293,6 +293,55 @@ exports.provisionUserProfile = onCall({ region: REGION }, async (request) => {
   }
 });
 
+/**
+ * Versões em vigor dos Termos de Uso e da Política de Privacidade. Precisam bater com
+ * TERMS_VERSION e PRIVACY_VERSION em src/legal/legal.ts.
+ */
+const LEGAL_VERSIONS = { terms: '2026-11-28', privacy: '2026-11-28' };
+
+/**
+ * Registra o aceite dos documentos legais em users/{uid}.legal. O cliente não grava
+ * esse campo (regras), então data e versão ficam sob controle do servidor. Cria o
+ * perfil se a conta acabou de nascer e o trigger onAuthUserCreated ainda não rodou.
+ */
+exports.acceptLegalTerms = onCall({ region: REGION }, async (request) => {
+  const userDoc = await assertActiveAuth(request);
+  const { termsVersion, privacyVersion, ageConfirmed, displayName } = request.data || {};
+  if (termsVersion !== LEGAL_VERSIONS.terms || privacyVersion !== LEGAL_VERSIONS.privacy) {
+    throw new HttpsError('failed-precondition', 'Versão dos termos desatualizada. Recarregue o app.');
+  }
+  if (ageConfirmed !== true) {
+    throw new HttpsError('invalid-argument', 'Confirmação de idade obrigatória.');
+  }
+  const cleanName = typeof displayName === 'string' ? displayName.trim().slice(0, 60) : '';
+
+  if (!userDoc.exists) {
+    await createUserProfileIfMissing({
+      uid: request.auth.uid,
+      email: request.auth.token?.email || '',
+      displayName: cleanName || request.auth.token?.name || null,
+    });
+  }
+
+  const db = getFirestore();
+  const userRef = db.doc(`users/${request.auth.uid}`);
+  const previous = userDoc.exists ? userDoc.data()?.legal : null;
+  const legal = {
+    termsVersion,
+    privacyVersion,
+    ageConfirmed: true,
+    acceptedAt: FieldValue.serverTimestamp(),
+    method: request.auth.token?.firebase?.sign_in_provider || null,
+  };
+  await userRef.set({ legal }, { merge: true });
+  // Histórico de aceites para comprovar o consentimento (Política, seção 6).
+  await userRef.collection('legalAcceptances').add({
+    ...legal,
+    previousTermsVersion: previous?.termsVersion || null,
+  });
+  return { success: true };
+});
+
 /** Admin da plataforma: cria conta Master ID + senha (para quem não tem login próprio). */
 exports.adminCreateUser = onCall({ region: REGION }, async (request) => {
   await assertPlatformAdmin(request);
@@ -1711,11 +1760,13 @@ Object.assign(
   exports,
   createOracleFunctions({
     REGION,
+    assertActiveAuth,
     assertGm,
     accessCoversCampaign,
     requireId,
     isId,
     hashToken,
     workspaceLog,
+    displayNameOf,
   }),
 );

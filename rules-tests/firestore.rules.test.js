@@ -593,3 +593,21 @@ describe('oráculo: templates, sessões e códigos', () => {
     await assertFails(setDoc(doc(db(A), 'oracleCodes/forjado'), { wsId: A }));
   });
 });
+
+describe('aceite dos termos', () => {
+  test('o usuário não grava o próprio aceite nem o histórico', async () => {
+    await assertFails(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), {
+      legal: { termsVersion: 'x', privacyVersion: 'x', ageConfirmed: true },
+    }));
+    await assertFails(setDoc(doc(db(PLAYER), `users/${PLAYER}/legalAcceptances/forjado`), { termsVersion: 'x' }));
+  });
+
+  test('só o próprio usuário lê o histórico de aceites', async () => {
+    await assertSucceeds(list(PLAYER, `users/${PLAYER}/legalAcceptances`));
+    await assertFails(list(A, `users/${PLAYER}/legalAcceptances`));
+    await assertFails(list('anon', `users/${PLAYER}/legalAcceptances`));
+  });
+
+  test('o usuário ainda troca o próprio nome de exibição', () =>
+    assertSucceeds(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { masterName: 'novo nome', displayName: 'novo nome' })));
+});

@@ -294,6 +294,63 @@ describe('oracleEngine (unitários)', () => {
     const p1Again = engine.buildPublicSlotPayload(session, 'ORC-1111');
     assert.deepEqual(p1.syncWords, p1Again.syncWords);
   });
+
+  test('hardening Etapa 1: round4(-0), clamp [-100,100], Húngaro com pesos negativos e detecção exata de desempate', () => {
+    assert.equal(Object.is(engine.round4(-0.00001), -0), false);
+    assert.equal(Object.is(engine.toMicro(-0.00001), -0), false);
+
+    // Húngaro direto com BigInt negativos e dimensões inválidas
+    assert.deepEqual(
+      engine.solveHungarianMaxBigInt([
+        [-10000000n, -5000000n],
+        [-8000000n, -9000000n],
+      ]),
+      [1, 0],
+    );
+    assert.throws(() =>
+      engine.solveHungarianMaxBigInt([
+        [1n, 2n],
+        [3n, 4n],
+        [5n, 6n],
+      ]),
+    );
+
+    // Palavras com peso negativo são penalidades (não contam como wordHits nem ativam wordPairSyncBonus)
+    const negWordTpl = engine.validateAndNormalizeTemplate({
+      name: 'Penalidades',
+      scoringRules: {
+        wordMatchPoints: 1,
+        wordPairSyncBonus: 5,
+        requiredWordCount: 2,
+        normalizeScores: true,
+      },
+      sheets: [
+        { id: 'A', name: 'Ficha A' },
+        { id: 'B', name: 'Ficha B' },
+      ],
+      questions: [],
+      syncWords: [
+        { id: 'wA1', label: 'A1', sheetId: 'A', weight: 0.1 },
+        { id: 'wA2', label: 'A2', sheetId: 'A', weight: -0.01 },
+        { id: 'wB1', label: 'B1', sheetId: 'B', weight: -1 },
+        { id: 'wB2', label: 'B2', sheetId: 'B', weight: -1 },
+      ],
+    });
+    const negAff = engine.calculateAffinity(negWordTpl, {}, ['wA1', 'wA2']);
+    assert.ok(negAff.scores.A <= 100 && negAff.scores.A >= -100);
+    assert.equal(negAff.wordHits.A, 1);
+
+    // Empate absoluto 2x2 constante deve acusar crypto_random em 100% das rodadas
+    const constRes = engine.resolveBatchAssignments(
+      [
+        { slotCode: 'S1', scores: { A: 50, B: 50 }, wordHits: {}, wordPositions: {}, selectedWordIds: [] },
+        { slotCode: 'S2', scores: { A: 50, B: 50 }, wordHits: {}, wordPositions: {}, selectedWordIds: [] },
+      ],
+      negWordTpl,
+    );
+    assert.equal(constRes.tieBreakAudit?.resolution, 'crypto_random');
+    assert.ok(constRes.tieBreakAudit?.contenders?.some((c) => c.won === false));
+  });
 });
 
 describe('oracle Cloud Functions (emulador)', () => {
@@ -329,8 +386,20 @@ describe('oracle Cloud Functions (emulador)', () => {
       'permission-denied',
     );
 
-    // Todos submetem em batch (sem autoResolve -> ficam em 'submitted')
-    const resA = await call(fns.oracleSubmitSlot, null, {
+    // Chamadas sem login (uid = null) são bloqueadas com unauthenticated
+    await expectCode(call(fns.oracleGetSlot, null, { slotCode: codeA }), 'unauthenticated');
+    await expectCode(
+      call(fns.oracleSubmitSlot, null, {
+        slotCode: codeA,
+        intakeData: { nome_participante: 'Alice' },
+        answers: { q1: 'q1_o1', q2: 'q2_o1' },
+        selectedWordIds: ['w_1_a', 'w_2_a', 'w_3_a', 'w_2_b'],
+      }),
+      'unauthenticated',
+    );
+
+    // Todos submetem em batch autenticados (sem autoResolve -> ficam em 'submitted')
+    const resA = await call(fns.oracleSubmitSlot, 'player_alice', {
       slotCode: codeA,
       intakeData: { nome_participante: 'Alice' },
       answers: { q1: 'q1_o1', q2: 'q2_o1' },
@@ -338,10 +407,12 @@ describe('oracle Cloud Functions (emulador)', () => {
     });
     assert.equal(resA.status, 'submitted');
     assert.equal(resA.sheet, undefined);
+    assert.equal(resA.createdCharacterName, 'Alice');
+    assert.ok(resA.createdCharacterId);
 
     // Reenvio bloqueado (idempotência)
     await expectCode(
-      call(fns.oracleSubmitSlot, null, {
+      call(fns.oracleSubmitSlot, 'player_alice', {
         slotCode: codeA,
         intakeData: { nome_participante: 'Alice' },
         answers: { q1: 'q1_o2', q2: 'q2_o2' },
@@ -350,14 +421,14 @@ describe('oracle Cloud Functions (emulador)', () => {
       'already-exists',
     );
 
-    await call(fns.oracleSubmitSlot, null, {
+    await call(fns.oracleSubmitSlot, 'player_bruno', {
       slotCode: codeB,
       intakeData: { nome_participante: 'Bruno' },
       answers: { q1: 'q1_o1', q2: 'q2_o1' },
       selectedWordIds: ['w_1_a', 'w_1_b', 'w_1_c', 'w_2_a'],
     });
 
-    await call(fns.oracleSubmitSlot, null, {
+    await call(fns.oracleSubmitSlot, 'player_clara', {
       slotCode: codeC,
       intakeData: { nome_participante: 'Clara' },
       answers: { q1: 'q1_o3', q2: 'q2_o3' },
@@ -371,9 +442,9 @@ describe('oracle Cloud Functions (emulador)', () => {
     });
     assert.equal(resolved.success, true);
 
-    const viewB = await call(fns.oracleGetSlot, null, { slotCode: codeB });
-    const viewA = await call(fns.oracleGetSlot, null, { slotCode: codeA });
-    const viewC = await call(fns.oracleGetSlot, null, { slotCode: codeC });
+    const viewB = await call(fns.oracleGetSlot, 'player_bruno', { slotCode: codeB });
+    const viewA = await call(fns.oracleGetSlot, 'player_alice', { slotCode: codeA });
+    const viewC = await call(fns.oracleGetSlot, 'player_clara', { slotCode: codeC });
 
     // Bruno (3 palavras da ficha_1) ganha ficha_1, Clara ganha ficha_3, Alice fica com ficha_2
     assert.equal(viewB.status, 'revealed');
@@ -383,7 +454,7 @@ describe('oracle Cloud Functions (emulador)', () => {
     assert.equal(viewA.sheet.id, 'ficha_2');
 
     // customFlavor aceita 'alcunha' (definido em flavorFields) e ignora 'codename' (não hardcoded!)
-    const savedFlavor = await call(fns.oracleSaveFlavor, null, {
+    const savedFlavor = await call(fns.oracleSaveFlavor, 'player_bruno', {
       slotCode: codeB,
       customFlavor: { alcunha: 'Sombra', codename: 'Ignorado' },
     });
@@ -395,7 +466,7 @@ describe('oracle Cloud Functions (emulador)', () => {
     const tpl = makeSampleTemplate(5);
     const created = await call(fns.oracleCreateSession, A, {
       wsId: A,
-      campaignId: null,
+      campaignId: 'X',
       templateData: tpl,
       title: 'Instantâneo',
       mode: 'instant',
@@ -404,7 +475,7 @@ describe('oracle Cloud Functions (emulador)', () => {
 
     const results = await Promise.all(
       created.slotCodes.map((code, i) =>
-        call(fns.oracleSubmitSlot, null, {
+        call(fns.oracleSubmitSlot, `player_${i + 1}`, {
           slotCode: code,
           intakeData: { nome_participante: `P${i + 1}` },
           answers: { q1: 'q1_o1', q2: 'q2_o1' },
@@ -427,7 +498,224 @@ describe('oracle Cloud Functions (emulador)', () => {
       'failed-precondition',
     );
     await call(fns.oracleDeleteSession, A, { wsId: A, sessionId: created.sessionId });
-    const afterDel = await call(fns.oracleGetSlot, null, { slotCode: created.slotCodes[0] });
+    const afterDel = await call(fns.oracleGetSlot, 'player_1', { slotCode: created.slotCodes[0] });
     assert.equal(afterDel.found, false);
+  });
+
+  test('hardening Etapa 2: bloqueia jogador sem workspace, addSlot após batch resolvido, maxLength em intake e linkedUid em flavor', async () => {
+    const tpl = makeSampleTemplate(4);
+    tpl.intakeFields = [
+      { id: 'nome_participante', label: 'Participante', type: 'text', required: true, maxLength: 10 },
+    ];
+
+    // Jogador comum sem documento workspaces/{PLAYER} não pode criar sessão no próprio UID
+    await expectCode(
+      call(fns.oracleCreateSession, PLAYER, {
+        wsId: PLAYER,
+        templateData: tpl,
+        title: 'Tentativa sem workspace',
+        mode: 'batch',
+        slotCount: 2,
+      }),
+      'permission-denied',
+    );
+
+    // Sessão batch parcial (3 vagas em 4 fichas, 2 submetem -> mestre resolve)
+    const created = await call(fns.oracleCreateSession, A, {
+      wsId: A,
+      campaignId: 'X',
+      templateData: tpl,
+      title: 'Hardening Batch',
+      mode: 'batch',
+      slotCount: 3,
+      autoResolve: false,
+    });
+    const [c1, c2, c3] = created.slotCodes;
+
+    // Submete c1 autenticado como PLAYER com nome > 10 chars (deve truncar em 10)
+    await call(fns.oracleSubmitSlot, PLAYER, {
+      slotCode: c1,
+      intakeData: { nome_participante: 'ABCDEFGHIJKLMNOP' },
+      answers: { q1: 'q1_o1', q2: 'q2_o1' },
+      selectedWordIds: ['w_1_a', 'w_1_b', 'w_2_a', 'w_3_a'],
+    });
+    await call(fns.oracleSubmitSlot, 'player_bruno', {
+      slotCode: c2,
+      intakeData: { nome_participante: 'Bruno' },
+      answers: { q1: 'q1_o2', q2: 'q2_o2' },
+      selectedWordIds: ['w_2_a', 'w_2_b', 'w_1_a', 'w_3_a'],
+    });
+
+    await call(fns.oracleResolveSession, A, { wsId: A, sessionId: created.sessionId });
+
+    // addSlot após batch resolvido deve falhar com failed-precondition
+    await expectCode(
+      call(fns.oracleAddSlot, A, { wsId: A, sessionId: created.sessionId }),
+      'failed-precondition',
+    );
+
+    // Vaga c1 vinculada a PLAYER recusa saveFlavor vindo de outro uid autenticado (B)
+    await expectCode(
+      call(fns.oracleSaveFlavor, B, { slotCode: c1, customFlavor: { alcunha: 'Invasor' } }),
+      'permission-denied',
+    );
+    const okFlavor = await call(fns.oracleSaveFlavor, PLAYER, {
+      slotCode: c1,
+      customFlavor: { alcunha: 'Titular' },
+    });
+    assert.equal(okFlavor.customFlavor.alcunha, 'Titular');
+
+    // Envio tardio de c3 recalcula resolutionMetrics com as 3 vagas reveladas
+    const beforeLateSnap = await db.doc(`workspaces/${A}/oracleSessions/${created.sessionId}`).get();
+    const scoreBeforeLate = beforeLateSnap.data().resolutionMetrics.totalScore;
+
+    const lateView = await call(fns.oracleSubmitSlot, 'player_clara', {
+      slotCode: c3,
+      intakeData: { nome_participante: 'Clara' },
+      answers: { q1: 'q1_o3', q2: 'q2_o3' },
+      selectedWordIds: ['w_3_a', 'w_3_b', 'w_3_c', 'w_4_a'],
+    });
+    assert.equal(lateView.status, 'revealed');
+
+    const afterLateSnap = await db.doc(`workspaces/${A}/oracleSessions/${created.sessionId}`).get();
+    const afterData = afterLateSnap.data();
+    assert.equal(afterData.slots[c1].intakeData.nome_participante, 'ABCDEFGHIJ');
+    assert.ok(afterData.resolutionMetrics.totalScore > scoreBeforeLate);
+  });
+
+  test('wordPositionWeights + wordCountBonuses (Convergência 4 casas) e tableProgress sem vazamento', async () => {
+    const template = {
+      id: 'convergencia_test',
+      name: 'Convergência Test',
+      rpgSystem: 'd616',
+      codePrefix: 'CVG',
+      scoringRules: {
+        questionPrimaryPoints: 2.35,
+        questionSecondaryPoints: 0.85,
+        wordMatchPoints: 1,
+        wordPairSyncBonus: 0,
+        requiredWordCount: 5,
+        specificityBonus: 0,
+        coherenceBonus: 0,
+        normalizeScores: false,
+        unexpectedThreshold: 2.0,
+        wordPositionWeights: [1.16, 1.08, 1.04, 1.02, 1.01],
+        wordCountBonuses: { '2': 0.25, '3': 0.75 },
+      },
+      intakeFields: [
+        { id: 'playerName', label: 'Jogador', type: 'text', required: true },
+        { id: 'civilName', label: 'Civil', type: 'text', required: true },
+      ],
+      sheets: [
+        { id: 'melee', name: 'Lutador Peso-Pesado' },
+        { id: 'agility', name: 'Atirador Acrobata' },
+      ],
+      questions: [
+        {
+          id: 'q1',
+          prompt: 'Falta energia',
+          options: [
+            { id: 'q1_m', text: 'Portão', weights: { melee: 2.35, agility: 0.3125 } },
+            { id: 'q1_a', text: 'Velas', weights: { agility: 2.35, melee: 0.3125 } },
+          ],
+        },
+      ],
+      syncWords: [
+        { id: 'w1', label: 'Impacto', sheetId: 'melee' },
+        { id: 'w2', label: 'Resistência', sheetId: 'melee' },
+        { id: 'w3', label: 'Firmeza', sheetId: 'melee' },
+        { id: 'w4', label: 'Precisão', sheetId: 'agility' },
+        { id: 'w5', label: 'Fuga', sheetId: 'agility' },
+        { id: 'w6', label: 'Reflexo', sheetId: 'agility' },
+      ],
+    };
+
+    const norm = engine.validateAndNormalizeTemplate(template);
+    const aff = engine.calculateAffinity(norm, { q1: 'q1_m' }, ['w1', 'w2', 'w3', 'w4', 'w5']);
+    // melee = 2.3500 + 1.1600 + 1.0800 + 1.0400 + 0.7500 (3 words bonus) = 6.3800
+    // agility = 0.3125 + 1.0200 + 1.0100 + 0.2500 (2 words bonus) = 2.5925
+    assert.equal(aff.scores.melee, 6.38);
+    assert.equal(aff.scores.agility, 2.5925);
+    assert.deepEqual(aff.wordPositions.melee, [1, 2, 3]);
+    assert.deepEqual(aff.wordPositions.agility, [4, 5]);
+
+    // Tentar criar Oráculo sem missão existente e sem newCampaignName deve falhar com invalid-argument
+    await expectCode(
+      call(fns.oracleCreateSession, A, {
+        wsId: A,
+        campaignId: null,
+        title: 'Sem Missão',
+        templateData: template,
+        mode: 'batch',
+      }),
+      'invalid-argument',
+    );
+
+    // Criar Oráculo informando newCampaignName cria a missão nova e já vincula a sessão
+    const created = await call(fns.oracleCreateSession, A, {
+      wsId: A,
+      newCampaignName: 'Convergência Macabra',
+      title: 'Mesa Convergência',
+      templateData: template,
+      mode: 'batch',
+      autoResolve: false,
+      maxPlayers: 2,
+    });
+    assert.ok(created.campaignId, 'deve retornar o ID da nova missão criada');
+    const newCampSnap = await db.doc(`workspaces/${A}/campaigns/${created.campaignId}`).get();
+    assert.equal(newCampSnap.exists, true);
+    assert.equal(newCampSnap.data().name, 'Convergência Macabra');
+
+    const [c1, c2] = created.slotCodes;
+
+    const sub1 = await call(fns.oracleSubmitSlot, PLAYER, {
+      slotCode: c1,
+      intakeData: { playerName: 'Marcelo', civilName: 'Dodói' },
+      answers: { q1: 'q1_m' },
+      selectedWordIds: ['w1', 'w2', 'w3', 'w4', 'w5'],
+    });
+    assert.equal(sub1.status, 'submitted');
+    assert.equal(sub1.createdCharacterName, 'Dodói');
+    assert.equal(sub1.campaignId, created.campaignId);
+    assert.ok(sub1.createdCharacterId);
+
+    // Verifica que o personagem "Dodói" foi criado na conta de PLAYER já com acesso à nova missão
+    const charSnap = await db.doc(`users/${PLAYER}/characters/${sub1.createdCharacterId}`).get();
+    assert.equal(charSnap.exists, true);
+    assert.equal(charSnap.data().codinome, 'Dodói');
+    assert.equal(charSnap.data().workspaceId, A);
+    assert.equal(charSnap.data().campaignId, created.campaignId);
+    assert.deepEqual(charSnap.data().unlockedCampaigns, [created.campaignId]);
+
+    const rosterSnap = await db.doc(`workspaces/${A}/players/${PLAYER}`).get();
+    assert.equal(rosterSnap.exists, true);
+    assert.ok(rosterSnap.data().characterIds.includes(sub1.createdCharacterId));
+    assert.ok(rosterSnap.data().campaignIds.includes(created.campaignId));
+
+    const memSnap = await db.doc(`users/${PLAYER}/memberships/${A}`).get();
+    assert.equal(memSnap.exists, true);
+    assert.equal(memSnap.data().isPlayer, true);
+
+    assert.equal(sub1.tableProgress.length, 2);
+    // tableProgress nunca vaza códigos secretos nem fichas antes de revelar
+    const serialized = JSON.stringify(sub1.tableProgress);
+    assert.ok(!serialized.includes(c2), 'tableProgress não pode vazar o código da outra vaga');
+    assert.equal(sub1.tableProgress.find((r) => r.isCurrent).displayName, 'Marcelo');
+    assert.equal(sub1.tableProgress.find((r) => r.isCurrent).resultSheetName, null);
+
+    await call(fns.oracleSubmitSlot, 'player_ana', {
+      slotCode: c2,
+      intakeData: { playerName: 'Ana', civilName: 'Clara' },
+      answers: { q1: 'q1_a' },
+      selectedWordIds: ['w4', 'w5', 'w6', 'w1', 'w2'],
+    });
+    await call(fns.oracleResolveSession, A, { wsId: A, sessionId: created.sessionId });
+
+    const rev1 = await call(fns.oracleGetSlot, PLAYER, { slotCode: c1 });
+    assert.equal(rev1.status, 'revealed');
+    assert.equal(rev1.affinityScore, 6.38);
+    assert.equal(rev1.wordHitsCount, 3);
+    assert.deepEqual(rev1.wordPositions, [1, 2, 3]);
+    assert.equal(rev1.tableProgress.find((r) => r.isCurrent).resultSheetName, 'Lutador Peso-Pesado');
   });
 });

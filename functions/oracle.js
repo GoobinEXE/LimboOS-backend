@@ -1,6 +1,9 @@
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const {
+  SCORE_SCALE,
+  round4,
+  toMicro,
   stripUndefined,
   normalizeSlotCode,
   sanitizePrefix,
@@ -9,6 +12,7 @@ const {
   calculateAffinity,
   resolveBatchAssignments,
   resolveInstantAssignment,
+  resolveCharacterNameFromIntake,
   buildPublicSlotPayload,
 } = require('./oracleEngine');
 
@@ -26,6 +30,42 @@ function cleanStringMap(raw, allowedKeys, maxLen = 1000) {
   return out;
 }
 
+function computeRevealedMetrics(slotsMap, template) {
+  const sheetIds = Array.isArray(template?.sheets) ? template.sheets.map((s) => s.id) : [];
+  const revealedSlots = Object.values(slotsMap || {}).filter(
+    (s) => s && s.status === 'revealed' && s.assignedSheetId,
+  );
+  if (revealedSlots.length === 0) return null;
+
+  let totalScoreMicro = 0;
+  let minScoreMicro = Infinity;
+  let firstChoicesHit = 0;
+  let totalWordHits = 0;
+
+  for (const s of revealedSlots) {
+    const sid = s.assignedSheetId;
+    const score = round4(s.affinityScore ?? s.scores?.[sid] ?? 0);
+    const scoreMicro = toMicro(score);
+    const bestSubMicro =
+      sheetIds.length > 0
+        ? Math.max(...sheetIds.map((id) => toMicro(s.scores?.[id] ?? 0)))
+        : scoreMicro;
+    const hits = Math.max(0, Math.floor(Number(s.wordHits?.[sid]) || 0));
+
+    totalScoreMicro += scoreMicro;
+    if (scoreMicro < minScoreMicro) minScoreMicro = scoreMicro;
+    if (scoreMicro === bestSubMicro) firstChoicesHit += 1;
+    totalWordHits += hits;
+  }
+
+  return {
+    totalScore: round4(totalScoreMicro / SCORE_SCALE),
+    minScore: round4((minScoreMicro === Infinity ? 0 : minScoreMicro) / SCORE_SCALE),
+    firstChoicesHit,
+    totalWordHits,
+  };
+}
+
 function createEmptySlot(slotCode, label) {
   return {
     slotCode,
@@ -33,6 +73,8 @@ function createEmptySlot(slotCode, label) {
     status: 'pending',
     locked: false,
     linkedUid: null,
+    createdCharacterId: null,
+    createdCharacterName: null,
     intakeData: null,
     answers: null,
     selectedWordIds: [],
@@ -62,12 +104,14 @@ function makeAudit(kind, message, extra = {}) {
 function createOracleFunctions(deps) {
   const {
     REGION,
+    assertActiveAuth,
     assertGm,
     accessCoversCampaign,
     requireId,
     isId,
     hashToken,
     workspaceLog,
+    displayNameOf,
   } = deps;
 
   async function allocateUniqueSlotCodes(db, prefix, count, existingCodes = new Set()) {
@@ -113,6 +157,7 @@ function createOracleFunctions(deps) {
     const {
       wsId,
       campaignId = null,
+      newCampaignName = null,
       templateId = null,
       templateData = null,
       title,
@@ -125,23 +170,67 @@ function createOracleFunctions(deps) {
 
     requireId(wsId, 'wsId');
     const access = await assertGm(request, wsId);
+    const db = getFirestore();
 
-    const normalizedCampaign =
-      typeof campaignId === 'string' && campaignId.trim() ? campaignId.trim() : null;
-    if (normalizedCampaign) {
-      if (!isId(normalizedCampaign)) {
-        throw new HttpsError('invalid-argument', 'campaignId inválido.');
+    if (access.role === 'owner' && request.auth?.token?.admin !== true) {
+      const wsSnap = await db.doc(`workspaces/${wsId}`).get();
+      if (!wsSnap.exists) {
+        throw new HttpsError('permission-denied', 'Pasta do mestre não encontrada ou não inicializada.');
       }
-      if (!accessCoversCampaign(access, normalizedCampaign)) {
-        throw new HttpsError('permission-denied', 'Sem permissão para esta campanha.');
-      }
-    } else if (access.role !== 'owner') {
-      throw new HttpsError('permission-denied', 'Co-mestre precisa vincular a sessão a uma campanha.');
     }
 
-    const db = getFirestore();
+    const cleanNewCampName =
+      typeof newCampaignName === 'string' && newCampaignName.trim()
+        ? newCampaignName.trim().slice(0, 120)
+        : null;
+    let normalizedCampaign =
+      typeof campaignId === 'string' && campaignId.trim() ? campaignId.trim() : null;
+    let createNewCampaignDoc = null;
+
+    if (!normalizedCampaign && cleanNewCampName) {
+      if (access.role !== 'owner') {
+        throw new HttpsError('permission-denied', 'Apenas o dono da pasta pode criar uma nova missão.');
+      }
+      const slugBase = cleanNewCampName
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40) || 'missao';
+      normalizedCampaign = `${slugBase}-${Date.now().toString(36)}`;
+      createNewCampaignDoc = {
+        id: normalizedCampaign,
+        name: cleanNewCampName,
+      };
+    }
+
+    if (!normalizedCampaign) {
+      throw new HttpsError(
+        'invalid-argument',
+        'Não é possível criar um Oráculo sem vinculá-lo a uma missão. Selecione uma missão existente ou crie uma nova missão.',
+      );
+    }
+
+    if (!isId(normalizedCampaign) || normalizedCampaign === 'new') {
+      throw new HttpsError('invalid-argument', 'campaignId inválido.');
+    }
+
+    if (!createNewCampaignDoc) {
+      if (!accessCoversCampaign(access, normalizedCampaign)) {
+        throw new HttpsError('permission-denied', 'Sem permissão para esta missão.');
+      }
+      const campSnap = await db.doc(`workspaces/${wsId}/campaigns/${normalizedCampaign}`).get();
+      if (!campSnap.exists) {
+        throw new HttpsError('not-found', 'A missão selecionada não existe nesta pasta.');
+      }
+    }
+
     let rawTemplate = templateData;
-    let resolvedTemplateId = typeof templateId === 'string' && templateId.trim() ? templateId.trim() : null;
+    const resolvedTemplateId =
+      !rawTemplate && typeof templateId === 'string' && templateId.trim()
+        ? templateId.trim()
+        : null;
 
     if (!rawTemplate && resolvedTemplateId) {
       if (!isId(resolvedTemplateId)) {
@@ -230,6 +319,32 @@ function createOracleFunctions(deps) {
     });
 
     const batch = db.batch();
+    if (createNewCampaignDoc) {
+      batch.set(db.doc(`workspaces/${wsId}/campaigns/${createNewCampaignDoc.id}`), {
+        id: createNewCampaignDoc.id,
+        name: createNewCampaignDoc.name,
+        description: normalizedTemplate.description || '',
+        location: '',
+        year: '1999',
+        rpgSystem: normalizedTemplate.rpgSystem || 'Sistema Livre',
+        status: 'Ativa',
+        imageUrl: '',
+        playerType: 'walkman',
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+    if (resolvedTemplateId) {
+      batch.set(
+        db.doc(`workspaces/${wsId}/oracleTemplates/${resolvedTemplateId}`),
+        {
+          campaignIds: FieldValue.arrayUnion(normalizedCampaign),
+          global: false,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+    }
     batch.set(sessionRef, sessionDoc);
     for (const { code, codeHash } of generated) {
       batch.set(db.doc(`oracleCodes/${codeHash}`), {
@@ -252,14 +367,16 @@ function createOracleFunctions(deps) {
     return {
       success: true,
       sessionId,
+      campaignId: normalizedCampaign,
       slotCodes: generated.map((g) => g.code),
     };
   });
 
   /**
-   * Consulta pública por slotCode. Mantém cegueira total enquanto pending.
+   * Consulta autenticada por slotCode. Mantém cegueira total enquanto pending.
    */
   const oracleGetSlot = onCall({ region: REGION }, async (request) => {
+    await assertActiveAuth(request);
     const rawCode = request.data?.slotCode;
     if (typeof rawCode !== 'string' || !rawCode.trim()) {
       return { found: false };
@@ -277,17 +394,28 @@ function createOracleFunctions(deps) {
     }
 
     const session = sessionSnap.data() || {};
-    if (!session.slots?.[entry.slotCode]) {
+    const slot = session.slots?.[entry.slotCode];
+    if (!slot) {
       return { found: false };
+    }
+
+    const uid = request.auth.uid;
+    if (slot.status !== 'pending' && slot.linkedUid && slot.linkedUid !== uid && entry.wsId !== uid) {
+      const memberSnap = await db.doc(`workspaces/${entry.wsId}/members/${uid}`).get();
+      if (!memberSnap.exists) {
+        throw new HttpsError('permission-denied', 'Esta vaga já está vinculada à conta de outro jogador.');
+      }
     }
 
     return buildPublicSlotPayload(session, entry.slotCode);
   });
 
   /**
-   * Submissão transacional de respostas do jogador.
+   * Submissão transacional de respostas do jogador + criação automática do novo personagem na conta.
    */
   const oracleSubmitSlot = onCall({ region: REGION }, async (request) => {
+    await assertActiveAuth(request);
+    const uid = request.auth.uid;
     const {
       slotCode: rawCode,
       intakeData: rawIntake,
@@ -302,6 +430,10 @@ function createOracleFunctions(deps) {
 
     const db = getFirestore();
     const codeHash = hashToken(normalizedCode);
+    const userNames =
+      typeof displayNameOf === 'function'
+        ? await displayNameOf(uid)
+        : { displayName: null, masterName: null };
 
     const updatedSession = await db.runTransaction(async (tx) => {
       const codeSnap = await tx.get(db.doc(`oracleCodes/${codeHash}`));
@@ -310,7 +442,15 @@ function createOracleFunctions(deps) {
       }
       const { wsId, sessionId, slotCode } = codeSnap.data() || {};
       const sessionRef = db.doc(`workspaces/${wsId}/oracleSessions/${sessionId}`);
-      const sessionSnap = await tx.get(sessionRef);
+      const wsRef = db.doc(`workspaces/${wsId}`);
+      const rosterRef = db.doc(`workspaces/${wsId}/players/${uid}`);
+      const membershipRef = db.doc(`users/${uid}/memberships/${wsId}`);
+
+      const [sessionSnap, wsSnap, rosterSnap] = await Promise.all([
+        tx.get(sessionRef),
+        tx.get(wsRef),
+        tx.get(rosterRef),
+      ]);
       if (!sessionSnap.exists) {
         throw new HttpsError('not-found', 'Sessão do Oráculo não encontrada.');
       }
@@ -333,6 +473,10 @@ function createOracleFunctions(deps) {
         2000,
       );
       for (const field of intakeFields) {
+        const fieldMaxLen = Math.min(Math.max(Math.floor(Number(field.maxLength) || 400), 1), 2000);
+        if (typeof intakeData[field.id] === 'string') {
+          intakeData[field.id] = intakeData[field.id].slice(0, fieldMaxLen);
+        }
         if (field.required && !intakeData[field.id]) {
           throw new HttpsError('invalid-argument', `Preencha o campo obrigatório: ${field.label}.`);
         }
@@ -346,9 +490,7 @@ function createOracleFunctions(deps) {
           }
         }
       }
-      const cleanWords = Array.isArray(rawWords)
-        ? rawWords.filter((w) => typeof w === 'string')
-        : [];
+      const cleanWords = Array.isArray(rawWords) ? rawWords : [];
 
       let affinity;
       try {
@@ -356,6 +498,53 @@ function createOracleFunctions(deps) {
       } catch (err) {
         throw new HttpsError('invalid-argument', err.message || 'Respostas inválidas.');
       }
+
+      // Cria SEMPRE um novo personagem na conta do jogador com o Nome Civil / nome informado no formulário
+      const characterName = resolveCharacterNameFromIntake(
+        intakeData,
+        intakeFields,
+        userNames.masterName || userNames.displayName || currentSlot.label || 'Agente',
+      );
+      const charRef = db.collection(`users/${uid}/characters`).doc();
+      const createdCharacterId = charRef.id;
+      const campaignId = session.campaignId || null;
+
+      tx.set(charRef, {
+        codinome: characterName,
+        agentStatus: 'vivo',
+        dangerLevel: 1,
+        archived: false,
+        workspaceId: wsId,
+        ...(campaignId ? { campaignId, unlockedCampaigns: [campaignId] } : { unlockedCampaigns: [] }),
+        oracleSessionId: sessionId,
+        oracleSlotCode: slotCode,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      tx.set(
+        rosterRef,
+        {
+          uid,
+          displayName: userNames.displayName,
+          masterName: userNames.masterName,
+          characterIds: FieldValue.arrayUnion(createdCharacterId),
+          ...(campaignId ? { campaignIds: FieldValue.arrayUnion(campaignId) } : {}),
+          status: 'active',
+          ...(rosterSnap.exists ? {} : { joinedAt: FieldValue.serverTimestamp() }),
+        },
+        { merge: true },
+      );
+
+      tx.set(
+        membershipRef,
+        {
+          wsId,
+          workspaceName: wsSnap.exists ? wsSnap.data()?.name || '' : '',
+          isPlayer: true,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
 
       const nowIso = new Date().toISOString();
       const auditLog = Array.isArray(session.auditLog) ? [...session.auditLog] : [];
@@ -389,7 +578,9 @@ function createOracleFunctions(deps) {
           ...currentSlot,
           status: 'revealed',
           locked: true,
-          linkedUid: request.auth?.uid || currentSlot.linkedUid || null,
+          linkedUid: uid,
+          createdCharacterId,
+          createdCharacterName: characterName,
           intakeData,
           answers: cleanAnswers,
           selectedWordIds: affinity.selectedWordIds,
@@ -403,6 +594,10 @@ function createOracleFunctions(deps) {
           isUnexpectedAssignment: pick.isUnexpectedAssignment,
           submittedAt: nowIso,
         });
+
+        if (session.mode === 'batch' && resolved) {
+          resolutionMetrics = computeRevealedMetrics(slots, template);
+        }
 
         const sheetName =
           template.sheets.find((s) => s.id === pick.sheetId)?.name || pick.sheetId;
@@ -426,7 +621,9 @@ function createOracleFunctions(deps) {
           ...currentSlot,
           status: 'submitted',
           locked: true,
-          linkedUid: request.auth?.uid || currentSlot.linkedUid || null,
+          linkedUid: uid,
+          createdCharacterId,
+          createdCharacterName: characterName,
           intakeData,
           answers: cleanAnswers,
           selectedWordIds: affinity.selectedWordIds,
@@ -520,6 +717,7 @@ function createOracleFunctions(deps) {
    * Salva campos de personalização pós-revelação definidos no modelo (flavorFields).
    */
   const oracleSaveFlavor = onCall({ region: REGION }, async (request) => {
+    await assertActiveAuth(request);
     const { slotCode: rawCode, customFlavor } = request.data || {};
     const normalizedCode = normalizeSlotCode(rawCode);
     if (!normalizedCode || normalizedCode.length < 4 || normalizedCode.length > 32) {
@@ -546,6 +744,9 @@ function createOracleFunctions(deps) {
       const slot = slots[slotCode];
       if (!slot || slot.status !== 'revealed') {
         throw new HttpsError('failed-precondition', 'A ficha desta vaga ainda não foi revelada.');
+      }
+      if (slot.linkedUid && request.auth?.uid && request.auth.uid !== slot.linkedUid) {
+        throw new HttpsError('permission-denied', 'Esta vaga está vinculada a outro participante.');
       }
 
       const template = session.templateSnapshot || {};
@@ -595,6 +796,9 @@ function createOracleFunctions(deps) {
       }
       if (!session.campaignId && access.role !== 'owner') {
         throw new HttpsError('permission-denied', 'Apenas o dono da pasta pode gerenciar sessões globais.');
+      }
+      if (session.mode !== 'batch') {
+        throw new HttpsError('failed-precondition', 'Apenas sessões em lote utilizam designação manual.');
       }
       if (session.resolved) {
         throw new HttpsError('failed-precondition', 'Esta sessão já foi designada.');
@@ -773,6 +977,12 @@ function createOracleFunctions(deps) {
     if (!preSession.campaignId && access.role !== 'owner') {
       throw new HttpsError('permission-denied', 'Apenas o dono da pasta pode gerenciar sessões globais.');
     }
+    if (preSession.mode === 'batch' && preSession.resolved) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Não é possível adicionar vagas a uma sessão em lote já designada.',
+      );
+    }
 
     const prefix = sanitizePrefix(preSession.codePrefix || preSession.templateSnapshot?.codePrefix);
     const existingCodes = new Set(Object.keys(preSession.slots || {}));
@@ -782,6 +992,12 @@ function createOracleFunctions(deps) {
       const snap = await tx.get(sessionRef);
       if (!snap.exists) throw new HttpsError('not-found', 'Sessão não encontrada.');
       const session = snap.data() || {};
+      if (session.mode === 'batch' && session.resolved) {
+        throw new HttpsError(
+          'failed-precondition',
+          'Não é possível adicionar vagas a uma sessão em lote já designada.',
+        );
+      }
       const slots = { ...(session.slots || {}) };
       const maxSlots = session.templateSnapshot?.sheets?.length || 0;
 
@@ -823,7 +1039,7 @@ function createOracleFunctions(deps) {
   });
 
   /**
-   * Mestre exclui sessão e limpa todos os hashes de código em oracleCodes/.
+   * Mestre exclui sessão e limpa todos os hashes de código em oracleCodes/ de forma transacional.
    */
   const oracleDeleteSession = onCall({ region: REGION }, async (request) => {
     const { wsId, sessionId } = request.data || {};
@@ -833,24 +1049,25 @@ function createOracleFunctions(deps) {
 
     const db = getFirestore();
     const sessionRef = db.doc(`workspaces/${wsId}/oracleSessions/${sessionId}`);
-    const snap = await sessionRef.get();
-    if (!snap.exists) {
-      return { success: true };
-    }
-    const session = snap.data() || {};
-    if (session.campaignId && !accessCoversCampaign(access, session.campaignId)) {
-      throw new HttpsError('permission-denied', 'Sem permissão para excluir esta sessão.');
-    }
-    if (!session.campaignId && access.role !== 'owner') {
-      throw new HttpsError('permission-denied', 'Apenas o dono da pasta pode excluir sessões globais.');
-    }
 
-    const batch = db.batch();
-    for (const slotCode of Object.keys(session.slots || {})) {
-      batch.delete(db.doc(`oracleCodes/${hashToken(normalizeSlotCode(slotCode))}`));
-    }
-    batch.delete(sessionRef);
-    await batch.commit();
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(sessionRef);
+      if (!snap.exists) {
+        return;
+      }
+      const session = snap.data() || {};
+      if (session.campaignId && !accessCoversCampaign(access, session.campaignId)) {
+        throw new HttpsError('permission-denied', 'Sem permissão para excluir esta sessão.');
+      }
+      if (!session.campaignId && access.role !== 'owner') {
+        throw new HttpsError('permission-denied', 'Apenas o dono da pasta pode excluir sessões globais.');
+      }
+
+      for (const slotCode of Object.keys(session.slots || {})) {
+        tx.delete(db.doc(`oracleCodes/${hashToken(normalizeSlotCode(slotCode))}`));
+      }
+      tx.delete(sessionRef);
+    });
 
     return { success: true };
   });
