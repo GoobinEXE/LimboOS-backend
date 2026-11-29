@@ -449,8 +449,10 @@ describe('jogador de A na campanha X', () => {
   test('não lista o roster', () => assertFails(list(PLAYER, `${WA}/players`)));
   test('não edita a própria anotação no roster', () =>
     assertFails(updateDoc(doc(db(PLAYER), `${WA}/players/${PLAYER}`), { notes: 'eu', gmLabel: 'eu' })));
-  test('não lê nem grava preferências da pasta', async () => {
-    await assertFails(get(PLAYER, `${WA}/config/settings`));
+  test('lê os itens persistentes da pasta, mas não grava preferências', async () => {
+    await assertSucceeds(get(PLAYER, `${WA}/config/settings`));
+    await assertFails(get(PLAYER, `${WA}/config/outro`));
+    await assertFails(get(PLAYER, `${WB}/config/settings`));
     await assertFails(setDoc(doc(db(PLAYER), `${WA}/config/settings`), { persistentItemIds: [] }));
   });
   test('não se dá campanhas pelo roster', () =>
@@ -610,4 +612,28 @@ describe('aceite dos termos', () => {
 
   test('o usuário ainda troca o próprio nome de exibição', () =>
     assertSucceeds(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { masterName: 'novo nome', displayName: 'novo nome' })));
+});
+
+describe('exclusão de conta', () => {
+  test('o usuário não apaga o próprio perfil nem o índice de pastas pelo cliente', async () => {
+    await assertFails(deleteDoc(doc(db(PLAYER), `users/${PLAYER}`)));
+    await assertFails(deleteDoc(doc(db(PLAYER), `users/${PLAYER}/memberships/${A}`)));
+    await assertFails(deleteDoc(doc(db(PLAYER), `users/${PLAYER}/legalAcceptances/qualquer`)));
+  });
+
+  test('o arquivo de aceites de contas excluídas é fechado para todos os clientes', async () => {
+    for (const persona of [PLAYER, A, PLATFORM, 'anon']) {
+      await assertFails(get(persona, `legalArchive/${PLAYER}`));
+      await assertFails(get(persona, `legalArchive/${PLAYER}/acceptances/a1`));
+    }
+    await assertFails(setDoc(doc(db(PLAYER), `legalArchive/${PLAYER}`), { uid: PLAYER }));
+    await assertFails(setDoc(doc(db(PLAYER), `legalArchive/${PLAYER}/acceptances/a1`), { termsVersion: 'x' }));
+  });
+
+  test('o controle de exportação de dados só é tocado pelas Functions', async () => {
+    for (const persona of [PLAYER, A, PLATFORM, 'anon']) {
+      await assertFails(get(persona, `dataExports/${PLAYER}`));
+    }
+    await assertFails(setDoc(doc(db(PLAYER), `dataExports/${PLAYER}`), { lastExportAt: new Date(0) }));
+  });
 });

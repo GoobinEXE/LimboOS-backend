@@ -9,6 +9,10 @@ const functionsV1 = require('firebase-functions/v1');
 const { sendToUser, logPush } = require('./push');
 const { createInvitePageHandler } = require('./invitePage');
 const { createOracleFunctions } = require('./oracle');
+const credentials = require('./credentials');
+const account = require('./account');
+const dataExport = require('./dataExport');
+const { ageBracket } = require('./legalAge');
 
 initializeApp();
 
@@ -297,7 +301,7 @@ exports.provisionUserProfile = onCall({ region: REGION }, async (request) => {
  * Versões em vigor dos Termos de Uso e da Política de Privacidade. Precisam bater com
  * TERMS_VERSION e PRIVACY_VERSION em src/legal/legal.ts.
  */
-const LEGAL_VERSIONS = { terms: '2026-11-28', privacy: '2026-11-28' };
+const LEGAL_VERSIONS = { terms: '2026-11-28.2', privacy: '2026-11-28.2' };
 
 /**
  * Registra o aceite dos documentos legais em users/{uid}.legal. O cliente não grava
@@ -306,12 +310,20 @@ const LEGAL_VERSIONS = { terms: '2026-11-28', privacy: '2026-11-28' };
  */
 exports.acceptLegalTerms = onCall({ region: REGION }, async (request) => {
   const userDoc = await assertActiveAuth(request);
-  const { termsVersion, privacyVersion, ageConfirmed, displayName } = request.data || {};
+  const { termsVersion, privacyVersion, birthMonth, birthYear, guardianConsent, displayName } = request.data || {};
   if (termsVersion !== LEGAL_VERSIONS.terms || privacyVersion !== LEGAL_VERSIONS.privacy) {
     throw new HttpsError('failed-precondition', 'Versão dos termos desatualizada. Recarregue o app.');
   }
-  if (ageConfirmed !== true) {
-    throw new HttpsError('invalid-argument', 'Confirmação de idade obrigatória.');
+  // Só a faixa etária é guardada; mês e ano de nascimento não vão para o banco.
+  const bracket = ageBracket(birthMonth, birthYear);
+  if (!bracket) {
+    throw new HttpsError('invalid-argument', 'Informe o mês e o ano de nascimento.', { reason: 'birth-date-invalid' });
+  }
+  if (bracket === 'child') {
+    throw new HttpsError('failed-precondition', 'O LimboOS é para maiores de 13 anos.', { reason: 'underage' });
+  }
+  if (bracket === 'teen' && guardianConsent !== true) {
+    throw new HttpsError('invalid-argument', 'Confirme a autorização do responsável.', { reason: 'guardian-required' });
   }
   const cleanName = typeof displayName === 'string' ? displayName.trim().slice(0, 60) : '';
 
@@ -330,6 +342,8 @@ exports.acceptLegalTerms = onCall({ region: REGION }, async (request) => {
     termsVersion,
     privacyVersion,
     ageConfirmed: true,
+    ageBracket: bracket,
+    guardianConsent: bracket === 'teen',
     acceptedAt: FieldValue.serverTimestamp(),
     method: request.auth.token?.firebase?.sign_in_provider || null,
   };
@@ -341,6 +355,12 @@ exports.acceptLegalTerms = onCall({ region: REGION }, async (request) => {
   });
   return { success: true };
 });
+
+/**
+ * Conta antiga (ID de agente → @limboos.local) migrando para e-mail real e senha nova,
+ * no mesmo uid. Detalhes em credentials.js.
+ */
+exports.upgradeLegacyCredentials = onCall({ region: REGION }, (request) => credentials.upgradeLegacyCredentials(request));
 
 /** Admin da plataforma: cria conta Master ID + senha (para quem não tem login próprio). */
 exports.adminCreateUser = onCall({ region: REGION }, async (request) => {
@@ -525,6 +545,15 @@ exports.aggregateUserCreation = onDocumentCreated(
     }
   },
 );
+
+/**
+ * O próprio usuário exclui a conta (exige login nos últimos 5 minutos). Recusa quando
+ * a pasta dele tem jogadores ou co-mestres. Detalhes em account.js.
+ */
+exports.deleteMyAccount = onCall({ region: REGION }, (request) => account.deleteMyAccount(request));
+
+/** Exportação dos dados da conta (Perfil → Conta e segurança → Baixar meus dados). */
+exports.exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSeconds: 120 }, (request) => dataExport.exportMyData(request));
 
 // ---------------------------------------------------------------------------
 // Convites

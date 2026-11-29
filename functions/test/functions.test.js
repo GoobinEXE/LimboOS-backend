@@ -344,23 +344,42 @@ describe('admin da plataforma', () => {
 });
 
 describe('aceite dos termos', () => {
-  const VERSIONS = { termsVersion: '2026-11-28', privacyVersion: '2026-11-28' };
+  const VERSIONS = { termsVersion: '2026-11-28.2', privacyVersion: '2026-11-28.2' };
+  const year = new Date().getUTCFullYear();
+  const ADULT = { birthMonth: 1, birthYear: year - 30 };
+  const TEEN = { birthMonth: 1, birthYear: year - 15 };
+  const CHILD = { birthMonth: 1, birthYear: year - 10 };
 
-  test('exige login, versão atual e confirmação de idade', async () => {
-    await expectCode(call(fns.acceptLegalTerms, null, { ...VERSIONS, ageConfirmed: true }), 'unauthenticated');
+  test('exige login, versão atual e data de nascimento válida', async () => {
+    await expectCode(call(fns.acceptLegalTerms, null, { ...VERSIONS, ...ADULT }), 'unauthenticated');
     await expectCode(
-      call(fns.acceptLegalTerms, PLAYER, { termsVersion: '2000-01-01', privacyVersion: VERSIONS.privacyVersion, ageConfirmed: true }),
+      call(fns.acceptLegalTerms, PLAYER, { termsVersion: '2000-01-01', privacyVersion: VERSIONS.privacyVersion, ...ADULT }),
       'failed-precondition',
     );
-    await expectCode(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ageConfirmed: false }), 'invalid-argument');
+    await expectCode(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ageConfirmed: true }), 'invalid-argument');
+    await expectCode(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, birthMonth: 13, birthYear: year - 30 }), 'invalid-argument');
+  });
+
+  test('menor de 13 é recusado e adolescente precisa da autorização do responsável', async () => {
+    await assert.rejects(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ...CHILD }), (err) => err.details?.reason === 'underage');
+    await assert.rejects(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ...TEEN }), (err) => err.details?.reason === 'guardian-required');
+    assert.equal((await db.doc(`users/${PLAYER}`).get()).data().legal, undefined);
+    await call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ...TEEN, guardianConsent: true });
+    const legal = (await db.doc(`users/${PLAYER}`).get()).data().legal;
+    assert.equal(legal.ageBracket, 'teen');
+    assert.equal(legal.guardianConsent, true);
+    assert.equal(legal.birthYear, undefined, 'não guarda o ano');
+    assert.equal(legal.birthMonth, undefined, 'não guarda o mês');
   });
 
   test('grava o aceite e o histórico', async () => {
-    await call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ageConfirmed: true }, { firebase: { sign_in_provider: 'password' } });
+    await call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ...ADULT }, { firebase: { sign_in_provider: 'password' } });
     const user = (await db.doc(`users/${PLAYER}`).get()).data();
     assert.equal(user.legal.termsVersion, VERSIONS.termsVersion);
     assert.equal(user.legal.privacyVersion, VERSIONS.privacyVersion);
     assert.equal(user.legal.ageConfirmed, true);
+    assert.equal(user.legal.ageBracket, 'adult');
+    assert.equal(user.legal.guardianConsent, false);
     assert.equal(user.legal.method, 'password');
     assert.ok(user.legal.acceptedAt);
     assert.equal(user.masterName, 'jogador', 'não mexe no perfil existente');
@@ -369,7 +388,7 @@ describe('aceite dos termos', () => {
   });
 
   test('cria o perfil de conta recém-criada antes do trigger', async () => {
-    await call(fns.acceptLegalTerms, 'recemCriado', { ...VERSIONS, ageConfirmed: true, displayName: '  Nova Agente  ' }, { email: 'nova@exemplo.com' });
+    await call(fns.acceptLegalTerms, 'recemCriado', { ...VERSIONS, ...ADULT, displayName: '  Nova Agente  ' }, { email: 'nova@exemplo.com' });
     const user = (await db.doc('users/recemCriado').get()).data();
     assert.equal(user.email, 'nova@exemplo.com');
     assert.equal(user.masterName, 'Nova Agente');
@@ -377,7 +396,7 @@ describe('aceite dos termos', () => {
   });
 
   test('conta suspensa não aceita', async () => {
-    await expectCode(call(fns.acceptLegalTerms, 'suspenso', { ...VERSIONS, ageConfirmed: true }), 'permission-denied');
+    await expectCode(call(fns.acceptLegalTerms, 'suspenso', { ...VERSIONS, ...ADULT }), 'permission-denied');
   });
 });
 
@@ -492,5 +511,231 @@ describe('agentes geridos pelo dono', () => {
       call(fns.transferCharacter, B, { wsId: A, fromUid: PLAYER, toUid: B, characterId }),
       'permission-denied',
     );
+  });
+});
+
+describe('exclusão da conta pelo próprio usuário', () => {
+  const { setAccountDepsForTests } = require('../account.js');
+  const { setAnalyticsDeletionForTests } = require('../analyticsDeletion.js');
+  let deletedAuth;
+  let deletedPrefixes;
+  let gaRequests;
+
+  before(() => {
+    setAnalyticsDeletionForTests(async (url, body) => { gaRequests.push({ url, body }); });
+    setAccountDepsForTests({
+      auth: () => ({ deleteUser: async (uid) => { deletedAuth.push(uid); } }),
+      storage: () => ({ bucket: () => ({ deleteFiles: async ({ prefix }) => { deletedPrefixes.push(prefix); } }) }),
+    });
+  });
+  after(() => {
+    setAccountDepsForTests();
+    setAnalyticsDeletionForTests();
+    delete process.env.GA4_PROPERTY_ID;
+  });
+  beforeEach(() => {
+    deletedAuth = [];
+    deletedPrefixes = [];
+    gaRequests = [];
+    delete process.env.GA4_PROPERTY_ID;
+  });
+
+  const fresh = (extra = {}) => ({ auth_time: Math.floor(Date.now() / 1000) - 30, email: 'jogador@exemplo.com', ...extra });
+  const del = (uid, token = fresh(), data = { confirm: true }) => call(fns.deleteMyAccount, uid, data, token);
+
+  test('exige login, confirmação e login recente', async () => {
+    await expectCode(call(fns.deleteMyAccount, null, { confirm: true }), 'unauthenticated');
+    await expectCode(del(PLAYER, fresh(), {}), 'invalid-argument');
+    await expectCode(del(PLAYER, fresh({ auth_time: Math.floor(Date.now() / 1000) - 3600 })), 'failed-precondition');
+    await expectCode(del(PLAYER, {}), 'failed-precondition');
+    assert.deepEqual(deletedAuth, []);
+    assert.ok((await db.doc(`users/${PLAYER}`).get()).exists);
+  });
+
+  test('jogador sai da mesa e perde agentes, progresso e aparelhos; o aceite vai para o arquivo', async () => {
+    const characterId = await joinPlayer();
+    await joinCoGm();
+    await call(fns.acceptLegalTerms, PLAYER, { termsVersion: '2026-11-28.2', privacyVersion: '2026-11-28.2', birthMonth: 1, birthYear: 1990 });
+    await db.doc(`users/${PLAYER}/characters/${characterId}/intel/m-x`).set({ unlockedAt: new Date() });
+    await db.doc(`users/${PLAYER}/characters/${characterId}/achievements/a1`).set({ workspaceId: A });
+    await db.doc(`users/${PLAYER}/devices/d1`).set({ token: 't', platform: 'ios', enabled: true });
+    assert.ok((await db.doc(`workspaces/${A}/players/${PLAYER}`).get()).exists);
+
+    const res = await del(PLAYER);
+    assert.equal(res.success, true);
+    assert.equal(res.deletedWorkspace, false);
+    assert.deepEqual(deletedAuth, [PLAYER]);
+    assert.ok(deletedPrefixes.includes(`profilePhotos/${PLAYER}/`));
+
+    assert.equal((await db.doc(`users/${PLAYER}`).get()).exists, false);
+    for (const sub of ['characters', 'devices', 'memberships', 'legalAcceptances']) {
+      assert.equal((await db.collection(`users/${PLAYER}/${sub}`).get()).size, 0, sub);
+    }
+    assert.equal((await db.collection(`users/${PLAYER}/characters/${characterId}/intel`).get()).size, 0);
+    assert.equal((await db.collection(`users/${PLAYER}/characters/${characterId}/achievements`).get()).size, 0);
+    assert.equal((await db.doc(`workspaces/${A}/players/${PLAYER}`).get()).exists, false);
+    const group = (await db.doc(`workspaces/${A}/groups/g-x`).get()).data();
+    assert.ok(!group.characterSlots.some((s) => s.uid === PLAYER));
+    assert.ok(!group.memberUids.includes(PLAYER));
+
+    const archive = (await db.doc(`legalArchive/${PLAYER}`).get()).data();
+    assert.equal(archive.email, 'jogador@exemplo.com');
+    assert.ok(archive.purgeAfter.toDate() > new Date(Date.now() + 4 * 365 * 24 * 3600 * 1000));
+    assert.equal((await db.collection(`legalArchive/${PLAYER}/acceptances`).get()).size, 1);
+
+    // A mesa e o co-mestre de A continuam intactos.
+    assert.ok((await db.doc(`workspaces/${A}/members/${COGM}`).get()).exists);
+    assert.ok((await db.doc(`workspaces/${A}/campaigns/X`).get()).exists);
+  });
+
+  test('co-mestre sai da lista de membros da pasta', async () => {
+    await joinCoGm();
+    await del(COGM, fresh({ email: 'co@exemplo.com' }));
+    assert.equal((await db.doc(`workspaces/${A}/members/${COGM}`).get()).exists, false);
+    assert.equal((await db.doc(`users/${COGM}`).get()).exists, false);
+  });
+
+  test('dono de pasta com jogador ou co-mestre é recusado sem apagar nada', async () => {
+    await joinPlayer();
+    await expectCode(del(A, fresh({ email: 'a@exemplo.com' })), 'failed-precondition');
+    assert.ok((await db.doc(`users/${A}`).get()).exists);
+    assert.ok((await db.doc(`workspaces/${A}/campaigns/X`).get()).exists);
+    assert.deepEqual(deletedAuth, []);
+
+    await call(fns.removePlayer, A, { wsId: A, uid: PLAYER });
+    await joinCoGm();
+    await assert.rejects(del(A, fresh()), (err) => err.details?.reason === 'workspace-has-members' && err.details.coGms === 1);
+  });
+
+  test('dono de pasta vazia apaga a pasta, os convites e os arquivos dela', async () => {
+    await call(fns.createInvite, A, { wsId: A, kind: 'player', campaignId: 'X' });
+    await db.doc('oracleCodes/hashA').set({ wsId: A, sessionId: 's1', slotCode: 'ABCD' });
+    await db.doc('oracleCodes/hashB').set({ wsId: B, sessionId: 's2', slotCode: 'EFGH' });
+
+    const res = await del(A, fresh({ email: 'a@exemplo.com' }));
+    assert.equal(res.deletedWorkspace, true);
+    assert.equal((await db.doc(`workspaces/${A}`).get()).exists, false);
+    assert.equal((await db.collection(`workspaces/${A}/mediaAssets`).get()).size, 0);
+    assert.equal((await db.collection('invites').where('wsId', '==', A).get()).size, 0);
+    assert.equal((await db.doc('oracleCodes/hashA').get()).exists, false);
+    assert.ok((await db.doc('oracleCodes/hashB').get()).exists);
+    assert.ok((await db.doc(`workspaces/${B}/mediaAssets/m-b`).get()).exists);
+    assert.ok(deletedPrefixes.includes(`workspaces/${A}/`));
+    assert.deepEqual(deletedAuth, [A]);
+  });
+  test('registros na mesa de outro mestre perdem o identificador e o GA recebe o pedido', async () => {
+    const characterId = await joinPlayer();
+    await db.doc(`workspaces/${A}/playEvents/p1`).set({ uid: PLAYER, characterId, tapeId: 't1', campaignId: 'X' });
+    await db.doc(`workspaces/${A}/playEvents/p2`).set({ uid: COGM, characterId: 'c2', tapeId: 't1', campaignId: 'X' });
+    await db.doc(`workspaces/${A}/activityLog/l1`).set({ uid: PLAYER, characterId, username: 'CORVO', campaignId: 'X', message: 'abriu' });
+    await db.doc(`workspaces/${A}/oracleSessions/s1`).set({
+      title: 'Sessão',
+      slots: {
+        AAAA: { code: 'AAAA', linkedUid: PLAYER, intakeData: { name: 'Fulano' }, answers: { q1: 'a' } },
+        BBBB: { code: 'BBBB', linkedUid: 'outro', intakeData: { name: 'Beltrano' } },
+      },
+    });
+    process.env.GA4_PROPERTY_ID = '123456';
+
+    await del(PLAYER);
+
+    const p1 = (await db.doc(`workspaces/${A}/playEvents/p1`).get()).data();
+    assert.equal(p1.uid, 'deleted-user');
+    assert.equal(p1.characterId, 'deleted-user');
+    assert.equal(p1.tapeId, 't1');
+    assert.equal((await db.doc(`workspaces/${A}/playEvents/p2`).get()).data().uid, COGM);
+    const l1 = (await db.doc(`workspaces/${A}/activityLog/l1`).get()).data();
+    assert.equal(l1.uid, 'deleted-user');
+    assert.equal(l1.username, 'deleted-user');
+    const slots = (await db.doc(`workspaces/${A}/oracleSessions/s1`).get()).data().slots;
+    assert.equal(slots.AAAA.linkedUid, null);
+    assert.equal(slots.AAAA.intakeData, undefined);
+    assert.equal(slots.AAAA.linkedAccountDeleted, true);
+    assert.deepEqual(slots.AAAA.answers, { q1: 'a' });
+    assert.equal(slots.BBBB.linkedUid, 'outro');
+    const logs = await db.collection(`workspaces/${A}/activityLog`).where('uid', '==', PLAYER).get();
+    assert.equal(logs.size, 0, 'nenhum log novo com o uid');
+
+    assert.equal(gaRequests.length, 1);
+    assert.match(gaRequests[0].url, /properties\/123456:submitUserDeletion$/);
+    assert.deepEqual(gaRequests[0].body, { userId: PLAYER });
+  });
+
+  test('sem GA4_PROPERTY_ID a exclusão segue sem chamar o GA', async () => {
+    await joinCoGm();
+    await del(COGM, fresh({ email: 'co@exemplo.com' }));
+    assert.equal(gaRequests.length, 0);
+    assert.deepEqual(deletedAuth, [COGM]);
+  });
+});
+
+describe('exportação dos dados da conta', () => {
+  const { setExportDepsForTests } = require('../dataExport.js');
+
+  before(() => {
+    setExportDepsForTests({
+      auth: () => ({
+        getUser: async (uid) => ({
+          uid,
+          email: 'jogador@exemplo.com',
+          emailVerified: true,
+          displayName: 'Jogador',
+          providerData: [{ providerId: 'password', email: 'jogador@exemplo.com' }],
+          metadata: { creationTime: 'Mon, 01 Jan 2026 00:00:00 GMT', lastSignInTime: null },
+          disabled: false,
+        }),
+      }),
+      storage: () => ({ bucket: () => ({ getFiles: async ({ prefix }) => [[{
+        name: `${prefix}foto.jpg`,
+        metadata: { size: '10', contentType: 'image/jpeg' },
+        getSignedUrl: async () => ['https://exemplo.test/foto'],
+      }]] }) }),
+    });
+  });
+  after(() => setExportDepsForTests());
+
+  test('exige login', async () => {
+    await expectCode(call(fns.exportMyData, null, {}), 'unauthenticated');
+  });
+
+  test('junta conta, agentes, mesa de outro mestre e arquivos, sem dados de outros jogadores', async () => {
+    const characterId = await joinPlayer();
+    await db.doc(`users/${PLAYER}/characters/${characterId}/intel/m-x`).set({ unlockedAt: new Date() });
+    await db.doc(`users/${PLAYER}/devices/d1`).set({ token: 'abcdefghijklmnopqrstuvwxyz', platform: 'ios' });
+    await db.doc(`workspaces/${A}/playEvents/p1`).set({ uid: PLAYER, characterId, tapeId: 't1' });
+    await db.doc(`workspaces/${A}/playEvents/p2`).set({ uid: COGM, characterId: 'c2', tapeId: 't1' });
+
+    const out = await call(fns.exportMyData, PLAYER, {});
+    assert.equal(out.format, 'limboos-data-export');
+    assert.equal(out.account.email, 'jogador@exemplo.com');
+    assert.equal(out.profile.path, `users/${PLAYER}`);
+    const chars = out.profile.collections.characters;
+    assert.ok(chars.some((c) => c.id === characterId && c.collections?.intel?.some((i) => i.id === 'm-x')));
+    const device = out.profile.collections.devices.find((d) => d.id === 'd1');
+    assert.ok(device.data.token.endsWith('…') && device.data.token.length < 20, 'token de push vem cortado');
+    const table = out.tablesOfOtherGms.find((w) => w.workspaceId === A);
+    assert.ok(table.roster);
+    assert.deepEqual(table.playEvents.map((e) => e.id), ['p1']);
+    assert.equal(out.ownWorkspace, null);
+    assert.equal(out.files.profilePhotos[0].url, 'https://exemplo.test/foto');
+    assert.ok(!JSON.stringify(out).includes(COGM), 'não traz dados de outra pessoa');
+  });
+
+  test('segunda exportação seguida é recusada', async () => {
+    await call(fns.exportMyData, PLAYER, {});
+    await assert.rejects(call(fns.exportMyData, PLAYER, {}), (err) => err.details?.reason === 'export-cooldown');
+  });
+
+  test('mestre recebe o conteúdo da própria pasta sem o roster', async () => {
+    await joinPlayer();
+    const out = await call(fns.exportMyData, A, {});
+    assert.equal(out.ownWorkspace.workspaceId, A);
+    assert.ok(Array.isArray(out.ownWorkspace.content.campaigns));
+    assert.equal(out.ownWorkspace.content.players, undefined);
+    const group = out.ownWorkspace.content.groups.find((g) => g.id === 'g-x');
+    assert.ok(group, 'esquadrão do mestre entra');
+    assert.equal(group.memberUids, undefined);
+    assert.equal(group.characterSlots, undefined);
+    assert.ok(!JSON.stringify(out.ownWorkspace).includes(PLAYER), 'não traz o jogador da mesa');
   });
 });

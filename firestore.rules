@@ -413,9 +413,11 @@ service cloud.firestore {
         allow update, delete: if isOwner(ws);
       }
 
-      // Preferências da pasta (ex.: itens persistentes entre missões): só o dono.
+      // Preferências da pasta: só o dono grava. Jogadores da pasta leem `settings`
+      // para o inventário respeitar os itens persistentes entre missões.
       match /config/{configDoc} {
-        allow read, write: if isOwner(ws);
+        allow read: if isOwner(ws) || (configDoc == 'settings' && isPlayer(ws));
+        allow write: if isOwner(ws);
       }
 
       // Agregados escritos por Cloud Functions.
@@ -432,6 +434,17 @@ service cloud.firestore {
 
     // Índice de códigos do Oráculo: só Cloud Functions leem e escrevem.
     match /oracleCodes/{codeHash} {
+      allow read, write: if false;
+    }
+
+    // Histórico de aceites de contas excluídas, guardado por 5 anos (Política, seção 6).
+    // Só Functions (deleteMyAccount) escrevem e leem.
+    match /legalArchive/{uid}/{document=**} {
+      allow read, write: if false;
+    }
+
+    // Controle de frequência da exportação de dados (Function exportMyData).
+    match /dataExports/{uid} {
       allow read, write: if false;
     }
 
