@@ -24,7 +24,7 @@ function fakeAuth() {
     async verifyIdToken(token) {
       const [uid, age] = token.split(':');
       if (!accounts[uid] || token.length < 20) throw new Error('token inválido');
-      return { uid, auth_time: now() - Number(age || 0) };
+      return { uid, auth_time: now() - Number(age || 0), email: accounts[uid].email, email_verified: accounts[uid].emailVerified };
     },
     async getUser(uid) {
       if (!accounts[uid]) throw Object.assign(new Error('não existe'), { code: 'auth/user-not-found' });
@@ -41,9 +41,10 @@ function fakeAuth() {
 }
 
 function call(uid, data, authAge = 0) {
+  const account = accounts[uid];
   return fft.wrap(fns.mergeAccounts)({
     data,
-    auth: uid ? { uid, token: { auth_time: now() - authAge } } : undefined,
+    auth: uid ? { uid, token: { auth_time: now() - authAge, email: account?.email, email_verified: account?.emailVerified } } : undefined,
     rawRequest: {},
   });
 }
@@ -134,7 +135,7 @@ describe('junção de contas', () => {
     const res = await call(LEGACY, { sourceIdToken: token(GOOGLE), confirm: true });
     assert.equal(res.success, true);
     assert.equal(res.characters, 2);
-    assert.equal(res.email, 'pessoa@gmail.com');
+    assert.equal(res.suggestedEmail, 'pessoa@gmail.com', 'e-mail só sugerido; o link de confirmação troca');
     assert.deepEqual(res.linked, ['google.com']);
 
     const chars = await db.collection(`users/${LEGACY}/characters`).get();
@@ -163,24 +164,34 @@ describe('junção de contas', () => {
 
     assert.equal((await db.doc(`users/${GOOGLE}`).get()).exists, false);
     assert.deepEqual(deleted, [GOOGLE]);
-    const emailUpdate = updates.find((u) => u.patch.email);
-    assert.deepEqual(emailUpdate, { uid: LEGACY, patch: { email: 'pessoa@gmail.com', emailVerified: true } });
+    assert.equal(updates.some((u) => u.patch.email), false, 'o servidor nunca troca o e-mail de login');
     const link = updates.find((u) => u.patch.providerToLink);
     assert.equal(link.patch.providerToLink.providerId, 'google.com');
     assert.equal(link.patch.providerToLink.uid, 'google-sub-123');
     const profile = (await db.doc(`users/${LEGACY}`).get()).data();
-    assert.equal(profile.email, 'pessoa@gmail.com');
-    assert.equal(profile.legacyEmail, 'gm.teste@limboos.local');
+    assert.equal(profile.email, 'gm.teste@limboos.local');
     assert.equal(profile.masterName, 'GM');
   });
 
   test('destino com e-mail real mantém o próprio e-mail e só ganha o login social', async () => {
-    accounts[LEGACY] = { ...accounts[LEGACY], email: 'real@exemplo.com' };
+    accounts[LEGACY] = { ...accounts[LEGACY], email: 'real@exemplo.com', emailVerified: true };
     await db.doc(`users/${LEGACY}`).set({ email: 'real@exemplo.com' }, { merge: true });
     const res = await call(LEGACY, { sourceIdToken: token(GOOGLE), confirm: true });
-    assert.equal(res.email, null);
+    assert.equal(res.suggestedEmail, null);
     assert.equal(updates.some((u) => u.patch.email), false);
     assert.ok(updates.some((u) => u.patch.providerToLink));
     assert.equal((await db.doc(`users/${LEGACY}`).get()).data().email, 'real@exemplo.com');
+  });
+
+  test('recusa conta com e-mail ainda não confirmado, dos dois lados', async () => {
+    accounts[GOOGLE] = { ...accounts[GOOGLE], emailVerified: false, providerData: [{ providerId: 'password', uid: 'pessoa@gmail.com' }] };
+    await expectReason(call(LEGACY, { sourceIdToken: token(GOOGLE) }), 'failed-precondition', 'source-email-unverified');
+    await expectReason(call(LEGACY, { sourceIdToken: token(GOOGLE), confirm: true }), 'failed-precondition', 'source-email-unverified');
+    assert.ok((await db.doc(`users/${GOOGLE}/characters/g2`).get()).exists, 'nada foi movido');
+
+    accounts[GOOGLE] = { ...accounts[GOOGLE], emailVerified: true };
+    accounts[LEGACY] = { ...accounts[LEGACY], email: 'nova@exemplo.com', emailVerified: false };
+    await expectReason(call(LEGACY, { sourceIdToken: token(GOOGLE), confirm: true }), 'failed-precondition', 'target-email-unverified');
+    assert.equal(deleted.length, 0);
   });
 });

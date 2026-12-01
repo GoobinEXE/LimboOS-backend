@@ -12,6 +12,7 @@ const { createOracleFunctions } = require('./oracle');
 const credentials = require('./credentials');
 const account = require('./account');
 const { createMergeAccounts } = require('./merge');
+const { assertVerifiedEmail } = require('./emailVerification');
 const dataExport = require('./dataExport');
 const { ageBracket } = require('./legalAge');
 const { createCodeAttemptLimiter } = require('./codeAttempts');
@@ -733,6 +734,8 @@ exports.invitePage = onRequest(
  */
 exports.acceptInvite = onCall({ region: REGION }, async (request) => {
   await assertActiveAuth(request);
+  // Entrar numa mesa exige e-mail confirmado (ou conta antiga, que confirma ao atualizar).
+  assertVerifiedEmail(request.auth.token);
   const { token, codinome } = request.data || {};
   if (typeof token !== 'string' || token.length < 10 || token.length > 64) {
     throw new HttpsError('invalid-argument', 'Convite inválido.');

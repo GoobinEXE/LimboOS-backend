@@ -8,6 +8,11 @@
  * manda o ID token dela. As duas sessões precisam ser recentes, porque a junção pode
  * trocar o e-mail de login do destino pelo da origem.
  *
+ * O e-mail de login nunca muda aqui. As duas contas precisam ter o e-mail confirmado
+ * (ou ser contas antigas, de e-mail interno). Quando a conta que fica ainda é antiga, a
+ * resposta sugere o e-mail da outra, e o cliente manda o link de confirmação para ele
+ * (verifyBeforeUpdateEmail): o login só troca quando a pessoa clica no e-mail.
+ *
  * Ordem pensada para não perder nada: tudo é copiado para o destino antes de qualquer
  * exclusão; a conta de origem do Auth é a última coisa apagada, e só então o login
  * social dela é ligado ao destino (o mesmo Google não pode estar em duas contas).
@@ -15,6 +20,7 @@
 const { HttpsError } = require('firebase-functions/v2/https');
 const { getAuth } = require('firebase-admin/auth');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
+const { assertVerifiedEmail } = require('./emailVerification');
 
 const RECENT_LOGIN_SECONDS = 10 * 60;
 const LEGACY_DOMAIN = '@limboos.local';
@@ -238,6 +244,8 @@ function createMergeAccounts({ recomputeRoster }) {
     const db = getFirestore();
     const source = await verifySource(request.data?.sourceIdToken);
     const sourceUid = source.uid;
+    assertVerifiedEmail(request.auth.token, 'target-email-unverified');
+    assertVerifiedEmail(source, 'source-email-unverified');
     if (sourceUid === targetUid) {
       throw new HttpsError('invalid-argument', 'As duas contas são a mesma.', { reason: 'same-account' });
     }
@@ -271,9 +279,9 @@ function createMergeAccounts({ recomputeRoster }) {
     const tables = await moveMemberships(db, sourceUid, targetUid, idMapByWs, recomputeRoster);
     await moveAccountExtras(db, sourceUid, targetUid);
 
-    // E-mail real da origem vira o login do destino quando o destino ainda usa o interno.
+    // Sugestão de e-mail para a conta antiga: o cliente envia o link de confirmação.
     const sourceEmail = (sourceRecord.email || '').toLowerCase();
-    const adoptEmail = Boolean(sourceEmail) && !isLegacyEmail(sourceEmail) && isLegacyEmail(targetRecord.email);
+    const suggestedEmail = sourceEmail && !isLegacyEmail(sourceEmail) && isLegacyEmail(targetRecord.email) ? sourceEmail : null;
     const socials = sourceRecord.providerData.filter((p) => SOCIAL_PROVIDERS.has(p.providerId));
 
     await db.recursiveDelete(db.doc(`users/${sourceUid}`));
@@ -282,23 +290,6 @@ function createMergeAccounts({ recomputeRoster }) {
     await auth.deleteUser(sourceUid);
 
     const warnings = [];
-    if (adoptEmail) {
-      try {
-        await auth.updateUser(targetUid, {
-          email: sourceEmail,
-          emailVerified: sourceRecord.emailVerified === true || socials.length > 0,
-        });
-        await db.doc(`users/${targetUid}`).set({
-          email: sourceEmail,
-          legacyEmail: targetRecord.email.toLowerCase(),
-          legacyMigratedAt: FieldValue.serverTimestamp(),
-          credentialUpgrade: FieldValue.delete(),
-        }, { merge: true });
-      } catch (err) {
-        console.error('[mergeAccounts] falha ao trocar o e-mail do destino:', err);
-        warnings.push('email');
-      }
-    }
     for (const p of socials) {
       try {
         await auth.updateUser(targetUid, {
@@ -321,7 +312,7 @@ function createMergeAccounts({ recomputeRoster }) {
         timestamp: new Date(),
         category: 'accounts_merged',
         uid: targetUid,
-        metadata: { sourceUid, characters: moved, tables, adoptedEmail: adoptEmail, linked: socials.map((p) => p.providerId), warnings },
+        metadata: { sourceUid, characters: moved, tables, suggestedEmail: Boolean(suggestedEmail), linked: socials.map((p) => p.providerId), warnings },
       });
     } catch (err) {
       console.error('[mergeAccounts] platformLog falhou:', err);
@@ -330,7 +321,7 @@ function createMergeAccounts({ recomputeRoster }) {
       success: true,
       characters: moved,
       tables,
-      email: adoptEmail && !warnings.includes('email') ? sourceEmail : null,
+      suggestedEmail,
       linked: socials.map((p) => p.providerId).filter((id) => !warnings.includes(id)),
       warnings,
     };

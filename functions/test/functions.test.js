@@ -15,7 +15,8 @@ const B = 'ownerB';
 const COGM = 'cogmX';
 const PLAYER = 'playerX';
 
-function call(fn, uid, data, token = {}) {
+// Por padrão, conta com e-mail confirmado (acceptInvite e outras exigem).
+function call(fn, uid, data, token = { email: `${uid}@exemplo.com`, email_verified: true }) {
   return fft.wrap(fn)({ data, auth: uid ? { uid, token } : undefined, rawRequest: {} });
 }
 
@@ -80,6 +81,18 @@ beforeEach(async () => {
 after(() => fft.cleanup());
 
 describe('convites', () => {
+  test('aceitar convite exige e-mail confirmado (conta antiga passa)', async () => {
+    const { token } = await call(fns.createInvite, A, { wsId: A, kind: 'player', campaignId: 'X', squadId: 'g-x' });
+    await assert.rejects(call(fns.acceptInvite, PLAYER, { token, codinome: 'Agente X' }, { email: 'p@exemplo.com', email_verified: false }), (err) => {
+      assert.equal(err.code, 'failed-precondition');
+      assert.equal(err.details?.reason, 'email-unverified');
+      return true;
+    });
+    await expectCode(call(fns.acceptInvite, PLAYER, { token, codinome: 'Agente X' }, {}), 'failed-precondition');
+    const res = await call(fns.acceptInvite, PLAYER, { token, codinome: 'Agente X' }, { email: 'rm-user-01@limboos.local' });
+    assert.equal(res.success, true);
+  });
+
   test('só o dono cria convite', async () => {
     await expectCode(call(fns.createInvite, COGM, { wsId: A, kind: 'cogm', campaignId: 'X' }), 'permission-denied');
     await expectCode(call(fns.createInvite, B, { wsId: A, kind: 'player', campaignId: 'X' }), 'permission-denied');
