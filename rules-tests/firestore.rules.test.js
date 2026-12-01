@@ -455,6 +455,9 @@ describe('jogador de A na campanha X', () => {
   test('contadores de tentativas de código ficam fechados', async () => {
     await assertFails(get(PLAYER, `codeAttempts/intel_uid_${PLAYER}`));
     await assertFails(setDoc(doc(db(PLAYER), `codeAttempts/intel_uid_${PLAYER}`), { failures: 0 }));
+    await assertFails(get(PLAYER, 'signupCodes/qualquer'));
+    await assertFails(setDoc(doc(db(PLAYER), 'signupCodes/qualquer'), { codeHash: 'x' }));
+    await assertFails(get(PLAYER, 'signupIps/qualquer'));
   });
   test('não envia mensagem como agente alheio', () =>
     assertFails(addDoc(collection(db(PLAYER), `${WA}/groups/g-x/messages`), {

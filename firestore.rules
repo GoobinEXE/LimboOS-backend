@@ -463,6 +463,14 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Códigos de cadastro e limites por IP (requestSignupCode/completeSignup): só Cloud Functions.
+    match /signupCodes/{emailHash} {
+      allow read, write: if false;
+    }
+    match /signupIps/{ipHash} {
+      allow read, write: if false;
+    }
+
     // Histórico de aceites de contas excluídas, guardado por 5 anos (Política, seção 6).
     // Só Functions (deleteMyAccount) escrevem e leem.
     match /legalArchive/{uid}/{document=**} {

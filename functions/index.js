@@ -16,6 +16,7 @@ const { assertVerifiedEmail } = require('./emailVerification');
 const dataExport = require('./dataExport');
 const { ageBracket } = require('./legalAge');
 const { createCodeAttemptLimiter } = require('./codeAttempts');
+const signup = require('./signup');
 
 initializeApp();
 
@@ -570,6 +571,13 @@ exports.deleteMyAccount = onCall({ region: REGION }, (request) => account.delete
  * Junta outra conta da mesma pessoa nesta (agentes, mesas e login do Google/Apple).
  * A pessoa prova a posse entrando na outra conta. Detalhes em merge.js.
  */
+/**
+ * Cadastro com e-mail e senha: reCAPTCHA + código de 6 dígitos enviado ao e-mail, e só
+ * então a conta é criada, já com o e-mail confirmado. Detalhes em signup.js.
+ */
+exports.requestSignupCode = onCall({ region: REGION }, (request) => signup.requestSignupCode(request));
+exports.completeSignup = onCall({ region: REGION }, (request) => signup.completeSignup(request));
+
 const mergeAccountsHandler = createMergeAccounts({ recomputeRoster: (wsId, uid) => recomputeRoster(wsId, uid) });
 exports.mergeAccounts = onCall({ region: REGION, timeoutSeconds: 120 }, (request) => mergeAccountsHandler(request));
 
