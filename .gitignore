@@ -17,3 +17,7 @@ firepit-log.txt
 # Spike de regras (Fase 0)
 rules-tests/node_modules/
 rules-tests/results.json
+
+# Segredos (functions/.env guarda GA4_PROPERTY_ID e afins)
+.env*
+!.env.example

@@ -1,5 +1,5 @@
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
-const { getFirestore, FieldValue } = require('firebase-admin/firestore');
+const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
 const {
   SCORE_SCALE,
   round4,
@@ -15,6 +15,7 @@ const {
   resolveCharacterNameFromIntake,
   buildPublicSlotPayload,
 } = require('./oracleEngine');
+const { createCodeAttemptLimiter } = require('./codeAttempts');
 
 function cleanStringMap(raw, allowedKeys, maxLen = 1000) {
   const out = {};
@@ -101,6 +102,18 @@ function makeAudit(kind, message, extra = {}) {
   });
 }
 
+
+// Validade das sessões novas. Sessões antigas, sem expiresAt, não expiram.
+const SESSION_DEFAULT_DAYS = 60;
+const SESSION_MAX_DAYS = 365;
+
+/** Sessão com expiresAt no passado. Só bloqueia o preenchimento de vagas pendentes. */
+function isSessionExpired(session) {
+  const exp = session?.expiresAt;
+  const ms = exp?.toMillis ? exp.toMillis() : null;
+  return typeof ms === 'number' && ms < Date.now();
+}
+
 function createOracleFunctions(deps) {
   const {
     REGION,
@@ -113,6 +126,11 @@ function createOracleFunctions(deps) {
     workspaceLog,
     displayNameOf,
   } = deps;
+
+  const codeAttempts = createCodeAttemptLimiter({ hashToken, prefix: 'oracle' });
+  const assertCodeAttemptsAllowed = (db, request) => codeAttempts.assertAllowed(db, request);
+  const recordCodeFailure = (db, request) => codeAttempts.recordFailure(db, request);
+  const rethrowAfterCodeMiss = (db, request, err) => codeAttempts.rethrowAfterMiss(db, request, err, 'code-not-found');
 
   async function allocateUniqueSlotCodes(db, prefix, count, existingCodes = new Set()) {
     const codes = [];
@@ -166,6 +184,7 @@ function createOracleFunctions(deps) {
       codePrefix,
       autoResolve = true,
       slotLabels = [],
+      expiresInDays,
     } = request.data || {};
 
     requireId(wsId, 'wsId');
@@ -300,6 +319,11 @@ function createOracleFunctions(deps) {
       autoResolve: safeMode === 'batch' ? Boolean(autoResolve) : false,
       maxPlayers: requestedSlots,
       codePrefix: finalPrefix,
+      expiresAt: Timestamp.fromMillis(
+        Date.now()
+          + Math.min(Math.max(Math.floor(Number(expiresInDays) || SESSION_DEFAULT_DAYS), 1), SESSION_MAX_DAYS)
+            * 24 * 60 * 60 * 1000,
+      ),
       version: 1,
       resolved: false,
       resolvedAt: null,
@@ -383,20 +407,29 @@ function createOracleFunctions(deps) {
     }
 
     const db = getFirestore();
+    await assertCodeAttemptsAllowed(db, request);
     const entry = await lookupSessionByCode(db, rawCode);
     if (!entry) {
+      await recordCodeFailure(db, request);
       return { found: false };
     }
 
     const sessionSnap = await db.doc(`workspaces/${entry.wsId}/oracleSessions/${entry.sessionId}`).get();
     if (!sessionSnap.exists) {
+      await recordCodeFailure(db, request);
       return { found: false };
     }
 
     const session = sessionSnap.data() || {};
     const slot = session.slots?.[entry.slotCode];
     if (!slot) {
+      await recordCodeFailure(db, request);
       return { found: false };
+    }
+    // Vaga ainda vazia numa sessão vencida: não abre o questionário. Fichas já
+    // enviadas ou reveladas continuam acessíveis.
+    if (slot.status === 'pending' && isSessionExpired(session)) {
+      return { found: false, reason: 'expired' };
     }
 
     const uid = request.auth.uid;
@@ -429,6 +462,7 @@ function createOracleFunctions(deps) {
     }
 
     const db = getFirestore();
+    await assertCodeAttemptsAllowed(db, request);
     const codeHash = hashToken(normalizedCode);
     const userNames =
       typeof displayNameOf === 'function'
@@ -438,7 +472,7 @@ function createOracleFunctions(deps) {
     const updatedSession = await db.runTransaction(async (tx) => {
       const codeSnap = await tx.get(db.doc(`oracleCodes/${codeHash}`));
       if (!codeSnap.exists) {
-        throw new HttpsError('not-found', 'Código de vaga não encontrado.');
+        throw new HttpsError('not-found', 'Código de vaga não encontrado.', { reason: 'code-not-found' });
       }
       const { wsId, sessionId, slotCode } = codeSnap.data() || {};
       const sessionRef = db.doc(`workspaces/${wsId}/oracleSessions/${sessionId}`);
@@ -463,6 +497,11 @@ function createOracleFunctions(deps) {
       }
       if (currentSlot.locked || currentSlot.status !== 'pending') {
         throw new HttpsError('already-exists', 'Esta vaga já foi preenchida e bloqueada.');
+      }
+      if (isSessionExpired(session)) {
+        throw new HttpsError('failed-precondition', 'Esta sessão do Oráculo foi encerrada pelo prazo.', {
+          reason: 'session-expired',
+        });
       }
 
       const template = session.templateSnapshot;
@@ -708,7 +747,7 @@ function createOracleFunctions(deps) {
         ...updatePayload,
         slotCode,
       };
-    });
+    }).catch((err) => rethrowAfterCodeMiss(db, request, err));
 
     return buildPublicSlotPayload(updatedSession, updatedSession.slotCode);
   });
@@ -725,12 +764,13 @@ function createOracleFunctions(deps) {
     }
 
     const db = getFirestore();
+    await assertCodeAttemptsAllowed(db, request);
     const codeHash = hashToken(normalizedCode);
 
     const saved = await db.runTransaction(async (tx) => {
       const codeSnap = await tx.get(db.doc(`oracleCodes/${codeHash}`));
       if (!codeSnap.exists) {
-        throw new HttpsError('not-found', 'Código de vaga não encontrado.');
+        throw new HttpsError('not-found', 'Código de vaga não encontrado.', { reason: 'code-not-found' });
       }
       const { wsId, sessionId, slotCode } = codeSnap.data() || {};
       const sessionRef = db.doc(`workspaces/${wsId}/oracleSessions/${sessionId}`);
@@ -768,7 +808,7 @@ function createOracleFunctions(deps) {
       });
 
       return merged;
-    });
+    }).catch((err) => rethrowAfterCodeMiss(db, request, err));
 
     return { success: true, customFlavor: saved };
   });

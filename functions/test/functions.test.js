@@ -272,6 +272,9 @@ describe('intel e QR com escopo de pasta', () => {
 
   test('conquista concedida grava a pasta e respeita a campanha', async () => {
     const characterId = await joinPlayer();
+    await db.doc(`workspaces/${A}/achievementDefs/ach1`).set({
+      campaignIds: ['X'], global: false, enabled: true, rule: { type: 'tapeCount', count: 1 },
+    });
     await call(fns.grantAchievements, PLAYER, { characterId, achievementIds: ['ach1'], campaignId: 'X' });
     const doc = (await db.doc(`users/${PLAYER}/characters/${characterId}/achievements/ach1__X`).get()).data();
     assert.equal(doc.workspaceId, A);
@@ -279,6 +282,41 @@ describe('intel e QR com escopo de pasta', () => {
       call(fns.grantAchievements, PLAYER, { characterId, achievementIds: ['ach2__Y'] }),
       'permission-denied',
     );
+  });
+
+  test('jogador não se concede conquista manual, inexistente ou desligada; mestre concede', async () => {
+    const characterId = await joinPlayer();
+    await db.doc(`workspaces/${A}/achievementDefs/achManual`).set({
+      campaignIds: ['X'], global: false, enabled: true, rule: { type: 'manual' },
+    });
+    await db.doc(`workspaces/${A}/achievementDefs/achOff`).set({
+      campaignIds: ['X'], global: false, enabled: false, rule: { type: 'tapeCount', count: 1 },
+    });
+    const res = await call(fns.grantAchievements, PLAYER, {
+      characterId, achievementIds: ['achManual', 'achOff', 'achGhost', 'ACH-LIMBO-FOUND'], campaignId: 'X',
+    });
+    assert.equal(res.count, 1);
+    assert.equal(res.skipped, 3);
+    const base = `users/${PLAYER}/characters/${characterId}/achievements`;
+    assert.equal((await db.doc(`${base}/achManual__X`).get()).exists, false);
+    assert.equal((await db.doc(`${base}/achGhost__X`).get()).exists, false);
+    assert.ok((await db.doc(`${base}/ACH-LIMBO-FOUND__X`).get()).exists);
+    await call(fns.grantAchievements, A, { characterId, achievementIds: ['achManual'], campaignId: 'X', targetUid: PLAYER });
+    assert.ok((await db.doc(`${base}/achManual__X`).get()).exists);
+  });
+
+  test('códigos de intel errados em excesso bloqueiam o jogador, não o mestre', async () => {
+    const characterId = await joinPlayer();
+    for (let i = 0; i < 30; i += 1) {
+      await call(fns.resolveIntelCode, PLAYER, { characterId, code: `chute-${i}` });
+    }
+    await expectCode(call(fns.resolveIntelCode, PLAYER, { characterId, code: 'm-x' }), 'resource-exhausted');
+    await expectCode(
+      call(fns.unlockIntel, PLAYER, { characterId, intelId: 'm-x', sourceCode: 'm-x' }),
+      'resource-exhausted',
+    );
+    const gm = await call(fns.resolveIntelCode, A, { characterId, code: 'm-x', targetUid: PLAYER });
+    assert.ok(gm.asset);
   });
 
   test('campanha ativa: só da mesa e liberada', async () => {
@@ -346,9 +384,9 @@ describe('admin da plataforma', () => {
 describe('aceite dos termos', () => {
   const VERSIONS = { termsVersion: '2026-11-28.2', privacyVersion: '2026-11-28.2' };
   const year = new Date().getUTCFullYear();
-  const ADULT = { birthMonth: 1, birthYear: year - 30 };
-  const TEEN = { birthMonth: 1, birthYear: year - 15 };
-  const CHILD = { birthMonth: 1, birthYear: year - 10 };
+  const ADULT = { birthDay: 1, birthMonth: 1, birthYear: year - 30 };
+  const TEEN = { birthDay: 1, birthMonth: 1, birthYear: year - 15 };
+  const CHILD = { birthDay: 1, birthMonth: 1, birthYear: year - 10 };
 
   test('exige login, versão atual e data de nascimento válida', async () => {
     await expectCode(call(fns.acceptLegalTerms, null, { ...VERSIONS, ...ADULT }), 'unauthenticated');
@@ -358,6 +396,19 @@ describe('aceite dos termos', () => {
     );
     await expectCode(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, ageConfirmed: true }), 'invalid-argument');
     await expectCode(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, birthMonth: 13, birthYear: year - 30 }), 'invalid-argument');
+    // Dia inexistente no mês (31 de abril, 29 de fevereiro fora de ano bissexto).
+    await expectCode(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, birthDay: 31, birthMonth: 4, birthYear: year - 30 }), 'invalid-argument');
+    await expectCode(call(fns.acceptLegalTerms, PLAYER, { ...VERSIONS, birthDay: 29, birthMonth: 2, birthYear: 2001 }), 'invalid-argument');
+  });
+
+  test('com o dia, a idade é exata no aniversário; sem o dia, vale o pior caso do mês', () => {
+    const { ageFrom } = require('../legalAge.js');
+    const now = new Date(Date.UTC(2026, 10, 29, 12));
+    assert.equal(ageFrom(11, 2013, now, 29), 13, 'faz 13 hoje');
+    assert.equal(ageFrom(11, 2013, now, 30), 12, 'faz 13 amanhã');
+    assert.equal(ageFrom(11, 2013, now), 12, 'sem o dia: mês do aniversário conta como não feito');
+    assert.equal(ageFrom(12, 2026, now, 1), null, 'data no futuro');
+    assert.equal(ageFrom(2, 2000, now, 29), 26, '29 de fevereiro em ano bissexto');
   });
 
   test('menor de 13 é recusado e adolescente precisa da autorização do responsável', async () => {
@@ -370,6 +421,7 @@ describe('aceite dos termos', () => {
     assert.equal(legal.guardianConsent, true);
     assert.equal(legal.birthYear, undefined, 'não guarda o ano');
     assert.equal(legal.birthMonth, undefined, 'não guarda o mês');
+    assert.equal(legal.birthDay, undefined, 'não guarda o dia');
   });
 
   test('grava o aceite e o histórico', async () => {

@@ -502,6 +502,55 @@ describe('oracle Cloud Functions (emulador)', () => {
     assert.equal(afterDel.found, false);
   });
 
+  test('segurança: código de 8 caracteres, limite de erros e prazo sem perder fichas enviadas', async () => {
+    const tpl = makeSampleTemplate(3);
+    const created = await call(fns.oracleCreateSession, A, {
+      wsId: A, campaignId: 'X', templateData: tpl, title: 'Prazo', mode: 'instant', slotCount: 2,
+    });
+    const [codeA, codeB] = created.slotCodes;
+    assert.match(codeA, /^[A-Z0-9]+-[A-Z0-9]{8}$/);
+
+    const sessionRef = db.doc(`workspaces/${A}/oracleSessions/${created.sessionId}`);
+    const session = (await sessionRef.get()).data();
+    assert.ok(session.expiresAt.toMillis() > Date.now());
+
+    // Ficha enviada antes do prazo continua acessível depois dele.
+    await call(fns.oracleSubmitSlot, PLAYER, {
+      slotCode: codeA,
+      intakeData: { nome_participante: 'Alice' },
+      answers: { q1: 'q1_o1', q2: 'q2_o1' },
+      selectedWordIds: ['w_1_a', 'w_2_a', 'w_3_a', 'w_2_b'],
+    });
+    await sessionRef.update({ expiresAt: new Date(Date.now() - 1000) });
+    const after = await call(fns.oracleGetSlot, PLAYER, { slotCode: codeA });
+    assert.equal(after.found, true);
+    assert.notEqual(after.status, 'pending');
+
+    // Vaga pendente numa sessão vencida não abre nem aceita respostas.
+    const pending = await call(fns.oracleGetSlot, 'outroJogador', { slotCode: codeB });
+    assert.deepEqual(pending, { found: false, reason: 'expired' });
+    await expectCode(
+      call(fns.oracleSubmitSlot, 'outroJogador', {
+        slotCode: codeB,
+        intakeData: { nome_participante: 'Bob' },
+        answers: { q1: 'q1_o1', q2: 'q2_o1' },
+        selectedWordIds: ['w_1_a', 'w_2_a', 'w_3_a', 'w_2_b'],
+      }),
+      'failed-precondition',
+    );
+
+    // Sessão antiga, sem expiresAt, segue aberta.
+    await sessionRef.update({ expiresAt: null });
+    assert.equal((await call(fns.oracleGetSlot, 'outroJogador', { slotCode: codeB })).found, true);
+
+    // 15 códigos errados bloqueiam a conta, inclusive para códigos certos.
+    for (let i = 0; i < 15; i += 1) {
+      assert.equal((await call(fns.oracleGetSlot, 'chutador', { slotCode: `ORC-ZZZZ${i}` })).found, false);
+    }
+    await expectCode(call(fns.oracleGetSlot, 'chutador', { slotCode: codeB }), 'resource-exhausted');
+    assert.equal((await call(fns.oracleGetSlot, 'outroJogador', { slotCode: codeB })).found, true);
+  });
+
   test('hardening Etapa 2: bloqueia jogador sem workspace, addSlot após batch resolvido, maxLength em intake e linkedUid em flavor', async () => {
     const tpl = makeSampleTemplate(4);
     tpl.intakeFields = [

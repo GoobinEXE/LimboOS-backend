@@ -317,15 +317,29 @@ service cloud.firestore {
 
         match /messages/{messageId} {
           allow read: if gmOfGroup() || memberOfGroup();
+          // Jogador escreve só como o próprio agente: campos fixos e senderName igual ao
+          // codinome do agente, para não se passar por NPC ou por outro jogador.
           allow create: if gmOfGroup() || (
             memberOfGroup()
-            && !request.resource.data.keys().hasAny(['notifyUid'])
             && request.resource.data.keys().hasAll(['senderId', 'text', 'createdAt'])
+            && request.resource.data.keys().hasOnly([
+              'id', 'senderId', 'senderName', 'senderNumber', 'text', 'createdAt',
+              'recipientId', 'recipientName', 'recipientNumber'
+            ])
             && request.resource.data.senderId is string
             && request.resource.data.text is string
             && request.resource.data.text.size() > 0
             && request.resource.data.text.size() < 4000
+            && request.resource.data.get('senderNumber', '') is string
+            && request.resource.data.get('senderNumber', '').size() < 32
+            && request.resource.data.get('recipientId', '') is string
+            && request.resource.data.get('recipientName', '') is string
+            && request.resource.data.get('recipientName', '').size() < 120
+            && request.resource.data.get('recipientNumber', '') is string
+            && request.resource.data.get('recipientNumber', '').size() < 32
             && exists(/databases/$(database)/documents/users/$(uid())/characters/$(request.resource.data.senderId))
+            && request.resource.data.get('senderName', '')
+              == get(/databases/$(database)/documents/users/$(uid())/characters/$(request.resource.data.senderId)).data.get('codinome', '')
           );
           allow update, delete: if gmOfGroup();
         }
@@ -408,7 +422,14 @@ service cloud.firestore {
         allow create: if isValidPayloadSize() && (
           isOwner(ws)
           || (isMember(ws) && request.resource.data.get('campaignId', null) in memberCampaigns(ws))
-          || (isPlayer(ws) && request.resource.data.uid == uid())
+          || (
+            isPlayer(ws)
+            && request.resource.data.uid == uid()
+            && (
+              request.resource.data.get('campaignId', null) == null
+              || request.resource.data.get('campaignId', null) in playerCampaigns(ws)
+            )
+          )
         );
         allow update, delete: if isOwner(ws);
       }
@@ -434,6 +455,11 @@ service cloud.firestore {
 
     // Índice de códigos do Oráculo: só Cloud Functions leem e escrevem.
     match /oracleCodes/{codeHash} {
+      allow read, write: if false;
+    }
+
+    // Contadores de códigos errados (Oráculo e intel): só Cloud Functions.
+    match /codeAttempts/{attemptId} {
       allow read, write: if false;
     }
 
@@ -463,8 +489,20 @@ service cloud.firestore {
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'lastLogin', 'masterName', 'displayName', 'notificationPrefs'
         ])
+        && nameFieldOk('masterName')
+        && nameFieldOk('displayName')
         && notificationPrefsOk();
       allow delete: if false;
+
+      // Nome muda só para texto curto; valores antigos ficam como estão até a próxima edição.
+      function nameFieldOk(field) {
+        return !(field in request.resource.data.diff(resource.data).affectedKeys())
+          || (
+            request.resource.data[field] is string
+            && request.resource.data[field].size() > 0
+            && request.resource.data[field].size() <= 80
+          );
+      }
 
       function notificationPrefsOk() {
         let prefs = request.resource.data.get('notificationPrefs', {});

@@ -13,6 +13,7 @@ const credentials = require('./credentials');
 const account = require('./account');
 const dataExport = require('./dataExport');
 const { ageBracket } = require('./legalAge');
+const { createCodeAttemptLimiter } = require('./codeAttempts');
 
 initializeApp();
 
@@ -26,6 +27,16 @@ const INVITE_MAX_USES = 200;
  * toda mesa que liga o mini-app, por isso não tem documento em mediaAssets.
  */
 const BUILTIN_INTEL_IDS = new Set(['evidence-disk-01-corrupted', 'evidence-disk-01']);
+
+/**
+ * Conquistas que o próprio código dos mini-apps concede (src/data/achievements.ts e
+ * chamadas grantAchievement no cliente). Valem em qualquer mesa sem achievementDefs.
+ */
+const BUILTIN_ACHIEVEMENT_IDS = new Set([
+  'ACH-BIOS-BOOT', 'ACH-WIN95-BOOT', 'ACH-OS-TRIPLE', 'ACH-REPAIR-APP', 'ACH-REPAIR-FAIL',
+  'ACH-REPAIR-SUCCESS', 'ACH-SECRET', 'ACH-LORE-ANALOG', 'ACH-LIMBO-FOUND', 'ACH-LIMBO-READ',
+  'ACH-VETERAN', 'ACH-SB-SIGNAL',
+]);
 
 // ---------------------------------------------------------------------------
 // Utilidades gerais
@@ -310,14 +321,15 @@ const LEGAL_VERSIONS = { terms: '2026-11-28.2', privacy: '2026-11-28.2' };
  */
 exports.acceptLegalTerms = onCall({ region: REGION }, async (request) => {
   const userDoc = await assertActiveAuth(request);
-  const { termsVersion, privacyVersion, birthMonth, birthYear, guardianConsent, displayName } = request.data || {};
+  const { termsVersion, privacyVersion, birthDay, birthMonth, birthYear, guardianConsent, displayName } = request.data || {};
   if (termsVersion !== LEGAL_VERSIONS.terms || privacyVersion !== LEGAL_VERSIONS.privacy) {
     throw new HttpsError('failed-precondition', 'Versão dos termos desatualizada. Recarregue o app.');
   }
-  // Só a faixa etária é guardada; mês e ano de nascimento não vão para o banco.
-  const bracket = ageBracket(birthMonth, birthYear);
+  // Só a faixa etária é guardada; a data de nascimento não vai para o banco. Sem o dia
+  // (versões antigas do app) a conta usa o pior caso do mês.
+  const bracket = ageBracket(birthMonth, birthYear, new Date(), birthDay ?? null);
   if (!bracket) {
-    throw new HttpsError('invalid-argument', 'Informe o mês e o ano de nascimento.', { reason: 'birth-date-invalid' });
+    throw new HttpsError('invalid-argument', 'Informe o dia, o mês e o ano de nascimento.', { reason: 'birth-date-invalid' });
   }
   if (bracket === 'child') {
     throw new HttpsError('failed-precondition', 'O LimboOS é para maiores de 13 anos.', { reason: 'underage' });
@@ -1117,6 +1129,9 @@ exports.aggregatePlayEvent = onDocumentCreated(
 // Intel, conquistas e QR
 // ---------------------------------------------------------------------------
 
+// Erros de código do jogador (QR ou ID digitado). O mestre não passa pelo limite.
+const intelCodeAttempts = createCodeAttemptLimiter({ hashToken, prefix: 'intel', perUid: 30, perIp: 120 });
+
 /** Confere se o código escaneado autoriza o intelId (QR do próprio item ou redirect da pasta). */
 async function qrAuthorizes(wsId, sourceCode, intelId) {
   const scanned = typeof sourceCode === 'string' ? sourceCode.trim() : '';
@@ -1158,8 +1173,12 @@ exports.unlockIntel = onCall({ region: REGION }, async (request) => {
     return { success: true, intelId };
   }
 
+  if (!ctx.gmAccess) {
+    await intelCodeAttempts.assertAllowed(db, request);
+  }
   const assetSnap = await db.doc(`workspaces/${wsId}/mediaAssets/${intelId}`).get();
   if (!assetSnap.exists) {
+    if (!ctx.gmAccess) await intelCodeAttempts.recordFailure(db, request);
     throw new HttpsError('not-found', 'Intel não encontrada nesta mesa.');
   }
   const asset = assetSnap.data() || {};
@@ -1172,9 +1191,11 @@ exports.unlockIntel = onCall({ region: REGION }, async (request) => {
     const existingUnlock = await intelRef.get();
     if (!existingUnlock.exists) {
       if (!assetVisibleToCharacter(ctx.charData, asset)) {
+        await intelCodeAttempts.recordFailure(db, request);
         throw new HttpsError('permission-denied', 'Intel de outra campanha.');
       }
       if (!(await qrAuthorizes(wsId, sourceCode, intelId))) {
+        await intelCodeAttempts.recordFailure(db, request);
         throw new HttpsError('permission-denied', 'Desbloqueio de mídia remota requer código QR válido.');
       }
     }
@@ -1195,6 +1216,22 @@ exports.unlockIntel = onCall({ region: REGION }, async (request) => {
 
   return { success: true, intelId };
 });
+
+/**
+ * O jogador só concede a si mesmo conquista embutida de mini-app ou definição ativa da
+ * pasta com regra automática, no escopo das campanhas do agente. Regra 'manual' é do mestre.
+ */
+async function playerCanSelfGrant(db, wsId, baseId, campaignId, allowedCampaigns) {
+  if (BUILTIN_ACHIEVEMENT_IDS.has(baseId)) return true;
+  const defSnap = await db.doc(`workspaces/${wsId}/achievementDefs/${baseId}`).get();
+  const def = defSnap.exists ? defSnap.data() || {} : null;
+  if (!def || def.enabled === false || !def.rule || def.rule.type === 'manual') return false;
+  const defCampaigns = Array.isArray(def.campaignIds) ? def.campaignIds : [];
+  if (def.global === true) return true;
+  return campaignId !== 'unscoped'
+    ? defCampaigns.includes(campaignId)
+    : defCampaigns.some((c) => allowedCampaigns.includes(c));
+}
 
 /** Concede conquistas a um agente (o próprio jogador ou um mestre da mesa). */
 exports.grantAchievements = onCall({ region: REGION }, async (request) => {
@@ -1217,6 +1254,7 @@ exports.grantAchievements = onCall({ region: REGION }, async (request) => {
 
   const db = getFirestore();
   const batch = db.batch();
+  let skipped = 0;
   for (const id of achievementIds) {
     if (!isId(id)) {
       throw new HttpsError('invalid-argument', 'achievementId inválido.');
@@ -1226,6 +1264,10 @@ exports.grantAchievements = onCall({ region: REGION }, async (request) => {
     const campFromDoc = isComposite ? id.slice(id.lastIndexOf('__') + 2) : resolvedCampaign;
     if (campFromDoc !== 'unscoped' && !allowedCampaigns.includes(campFromDoc)) {
       throw new HttpsError('permission-denied', 'Conquista de campanha não liberada ao agente.');
+    }
+    if (!ctx.gmAccess && !(await playerCanSelfGrant(db, wsId, baseId, campFromDoc, allowedCampaigns))) {
+      skipped += 1;
+      continue;
     }
     const docId = `${baseId}__${campFromDoc}`;
     batch.set(db.doc(`users/${ctx.uid}/characters/${characterId}/achievements/${docId}`), {
@@ -1238,7 +1280,7 @@ exports.grantAchievements = onCall({ region: REGION }, async (request) => {
     }, { merge: true });
   }
   await batch.commit();
-  return { success: true, count: achievementIds.length };
+  return { success: true, count: achievementIds.length - skipped, skipped };
 });
 
 /**
@@ -1264,11 +1306,15 @@ exports.resolveIntelCode = onCall({ region: REGION }, async (request) => {
   }
   const ctx = await resolveLookupContext(request, { characterId, targetUid, wsId });
   const db = getFirestore();
+  if (!ctx.gmAccess) {
+    await intelCodeAttempts.assertAllowed(db, request);
+  }
 
   const redirectSnap = await db.doc(`workspaces/${ctx.wsId}/qrRedirects/${code}`).get();
   const viaRedirect = redirectSnap.exists;
   const finalCode = viaRedirect ? (redirectSnap.data()?.targetId || code) : code;
   if (!isId(finalCode)) {
+    if (!ctx.gmAccess) await intelCodeAttempts.recordFailure(db, request);
     return { success: true, redirectedId: null, asset: null };
   }
 
@@ -1276,6 +1322,8 @@ exports.resolveIntelCode = onCall({ region: REGION }, async (request) => {
   const asset = assetSnap.exists ? assetSnap.data() || {} : null;
   const visible = asset && (ctx.gmAccess ? assetVisibleToGm(ctx.gmAccess, asset) : assetVisibleToCharacter(ctx.charData, asset));
   if (!visible) {
+    // Redirect existente é código válido do mestre (pode apontar para intel embutida).
+    if (!ctx.gmAccess && !viaRedirect) await intelCodeAttempts.recordFailure(db, request);
     return { success: true, redirectedId: viaRedirect ? finalCode : null, asset: null };
   }
   return {

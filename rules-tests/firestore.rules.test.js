@@ -435,8 +435,26 @@ describe('jogador de A na campanha X', () => {
   test('lê e envia mensagem no próprio esquadrão', async () => {
     await assertSucceeds(list(PLAYER, `${WA}/groups/g-x/messages`));
     await assertSucceeds(addDoc(collection(db(PLAYER), `${WA}/groups/g-x/messages`), {
-      senderId: 'chX', text: 'na escuta', createdAt: 1,
+      senderId: 'chX', senderName: 'Agente X', senderNumber: '555-0101', text: 'na escuta', createdAt: 1,
+      recipientId: 'npc', recipientName: 'Contato', recipientNumber: '555-0000',
     }));
+  });
+  test('não envia mensagem com nome de NPC ou campos extras', async () => {
+    await assertFails(addDoc(collection(db(PLAYER), `${WA}/groups/g-x/messages`), {
+      senderId: 'chX', senderName: 'Diretor', text: 'ordem falsa', createdAt: 1,
+    }));
+    await assertFails(addDoc(collection(db(PLAYER), `${WA}/groups/g-x/messages`), {
+      senderId: 'chX', senderName: 'Agente X', text: 'oi', createdAt: 1, npcId: 'npc',
+    }));
+  });
+  test('log do jogador só com campanha dele ou sem campanha', async () => {
+    await assertSucceeds(addDoc(collection(db(PLAYER), `${WA}/activityLog`), { uid: PLAYER, campaignId: 'X' }));
+    await assertSucceeds(addDoc(collection(db(PLAYER), `${WA}/activityLog`), { uid: PLAYER, campaignId: null }));
+    await assertFails(addDoc(collection(db(PLAYER), `${WA}/activityLog`), { uid: PLAYER, campaignId: 'Y' }));
+  });
+  test('contadores de tentativas de código ficam fechados', async () => {
+    await assertFails(get(PLAYER, `codeAttempts/intel_uid_${PLAYER}`));
+    await assertFails(setDoc(doc(db(PLAYER), `codeAttempts/intel_uid_${PLAYER}`), { failures: 0 }));
   });
   test('não envia mensagem como agente alheio', () =>
     assertFails(addDoc(collection(db(PLAYER), `${WA}/groups/g-x/messages`), {
@@ -541,7 +559,7 @@ describe('push: aparelhos, preferências e histórico', () => {
     assertFails(updateDoc(doc(db(A), `users/${PLAYER}`), { notificationPrefs: { intel: false } })));
   test('jogador não marca notifyUid em mensagem do esquadrão', () =>
     assertFails(setDoc(doc(db(PLAYER), `${WA}/groups/g-x/messages/forjada`), {
-      senderId: 'chX', text: 'oi', createdAt: serverTimestamp(), notifyUid: PLAYER_Y,
+      senderId: 'chX', senderName: 'Agente X', text: 'oi', createdAt: serverTimestamp(), notifyUid: PLAYER_Y,
     })));
   test('histórico e lembretes não têm acesso direto', async () => {
     await assertFails(list(A, `${WA}/pushLog`));
@@ -612,6 +630,12 @@ describe('aceite dos termos', () => {
 
   test('o usuário ainda troca o próprio nome de exibição', () =>
     assertSucceeds(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { masterName: 'novo nome', displayName: 'novo nome' })));
+
+  test('nome de exibição precisa ser texto de até 80 caracteres', async () => {
+    await assertFails(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { masterName: 'x'.repeat(81) }));
+    await assertFails(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { displayName: 42 }));
+    await assertFails(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { displayName: '' }));
+  });
 });
 
 describe('exclusão de conta', () => {

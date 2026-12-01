@@ -79,6 +79,13 @@ describe('storage multi-tenant', () => {
   });
   test('tipo de arquivo fora da lista é negado', () =>
     assertFails(put(A, `workspaces/${A}/media/x.exe`, 'application/x-msdownload')));
+  test('texto: só formatos que o navegador não executa', async () => {
+    await assertSucceeds(put(A, `workspaces/${A}/media/nota.txt`, 'text/plain'));
+    await assertSucceeds(put(A, `workspaces/${A}/media/nota.md`, 'text/markdown'));
+    await assertFails(put(A, `workspaces/${A}/media/pagina.html`, 'text/html'));
+    await assertFails(put(A, `workspaces/${A}/media/script.js`, 'text/javascript'));
+    await assertFails(put(A, `workspaces/${A}/oracle/tpl1/pagina.html`, 'text/html'));
+  });
   test('jogador lê avatar de NPC da pasta, não a mídia', async () => {
     await assertSucceeds(read(PLAYER, `workspaces/${A}/npcAvatars/npc.png`));
     await assertFails(read(PLAYER, `workspaces/${A}/campaigns/X/media/audio/x.mp3`));

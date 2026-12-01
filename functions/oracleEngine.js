@@ -1,6 +1,9 @@
 const crypto = require('node:crypto');
 
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+// 8 caracteres de 31 símbolos (~39 bits): inviável de adivinhar com o limite de
+// tentativas de oracle.js. Códigos antigos de 4 caracteres continuam válidos.
+const SLOT_CODE_SUFFIX_LENGTH = 8;
 const SCORE_SCALE = 10000;
 const MAX_SHEETS = 64;
 const MAX_QUESTIONS = 100;
@@ -130,7 +133,7 @@ function generateSlotCode(prefix, randomBytesFn = crypto.randomBytes) {
 
   if (randomBytesFn === crypto.randomBytes) {
     let suffix = '';
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < SLOT_CODE_SUFFIX_LENGTH; i++) {
       suffix += CODE_ALPHABET[crypto.randomInt(0, alphaLen)];
     }
     return `${safePrefix}-${suffix}`;
@@ -138,20 +141,20 @@ function generateSlotCode(prefix, randomBytesFn = crypto.randomBytes) {
 
   let suffix = '';
   let attempts = 0;
-  while (suffix.length < 4 && attempts < 8) {
+  while (suffix.length < SLOT_CODE_SUFFIX_LENGTH && attempts < 8) {
     attempts += 1;
-    const bytes = randomBytesFn(6);
+    const bytes = randomBytesFn(SLOT_CODE_SUFFIX_LENGTH + 4);
     if (!bytes || !bytes.length) break;
-    for (let i = 0; i < bytes.length && suffix.length < 4; i++) {
+    for (let i = 0; i < bytes.length && suffix.length < SLOT_CODE_SUFFIX_LENGTH; i++) {
       const b = bytes[i] & 0xff;
       if (b < maxUnbiased) {
         suffix += CODE_ALPHABET[b % alphaLen];
       }
     }
   }
-  if (suffix.length < 4) {
-    const fallbackBytes = randomBytesFn(6);
-    for (let i = suffix.length; i < 4; i++) {
+  if (suffix.length < SLOT_CODE_SUFFIX_LENGTH) {
+    const fallbackBytes = randomBytesFn(SLOT_CODE_SUFFIX_LENGTH);
+    for (let i = suffix.length; i < SLOT_CODE_SUFFIX_LENGTH; i++) {
       const b = fallbackBytes && fallbackBytes.length ? fallbackBytes[i % fallbackBytes.length] & 0xff : 0;
       suffix += CODE_ALPHABET[b % alphaLen];
     }
