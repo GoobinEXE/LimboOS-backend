@@ -11,6 +11,7 @@ const { createInvitePageHandler } = require('./invitePage');
 const { createOracleFunctions } = require('./oracle');
 const credentials = require('./credentials');
 const account = require('./account');
+const { createMergeAccounts } = require('./merge');
 const dataExport = require('./dataExport');
 const { ageBracket } = require('./legalAge');
 const { createCodeAttemptLimiter } = require('./codeAttempts');
@@ -564,6 +565,13 @@ exports.aggregateUserCreation = onDocumentCreated(
  */
 exports.deleteMyAccount = onCall({ region: REGION }, (request) => account.deleteMyAccount(request));
 
+/**
+ * Junta outra conta da mesma pessoa nesta (agentes, mesas e login do Google/Apple).
+ * A pessoa prova a posse entrando na outra conta. Detalhes em merge.js.
+ */
+const mergeAccountsHandler = createMergeAccounts({ recomputeRoster: (wsId, uid) => recomputeRoster(wsId, uid) });
+exports.mergeAccounts = onCall({ region: REGION, timeoutSeconds: 120 }, (request) => mergeAccountsHandler(request));
+
 /** Exportação dos dados da conta (Perfil → Conta e segurança → Baixar meus dados). */
 exports.exportMyData = onCall({ region: REGION, memory: '512MiB', timeoutSeconds: 120 }, (request) => dataExport.exportMyData(request));
 
@@ -986,9 +994,10 @@ exports.transferCharacter = onCall({ region: REGION }, async (request) => {
   const subcollections = ['intel', 'achievements', 'stats'];
   const subSnaps = await Promise.all(subcollections.map((name) => fromRef.collection(name).get()));
   const writes = [];
-  writes.push((b) => b.set(toRef, charSnap.data()));
+  writes.push((b) => b.set(toRef, { ...charSnap.data(), movedFromUid: fromUid }));
   subSnaps.forEach((snap, i) => snap.docs.forEach((d) => {
-    writes.push((b) => b.set(toRef.collection(subcollections[i]).doc(d.id), d.data()));
+    // movedFromUid evita que os gatilhos de push tratem a cópia como entrega nova.
+    writes.push((b) => b.set(toRef.collection(subcollections[i]).doc(d.id), { ...d.data(), movedFromUid: fromUid }));
   }));
   subSnaps.forEach((snap) => snap.docs.forEach((d) => writes.push((b) => b.delete(d.ref))));
   writes.push((b) => b.delete(fromRef));
@@ -1465,7 +1474,8 @@ exports.pushOnIntelGranted = onDocumentCreated(
   { document: 'users/{uid}/characters/{characterId}/intel/{intelId}', region: REGION },
   async (event) => {
     const data = event.data?.data();
-    if (!data || data.source !== 'admin' || !isId(data.workspaceId)) return;
+    // movedFromUid: cópia feita ao mover o agente de conta, não é entrega nova.
+    if (!data || data.source !== 'admin' || !isId(data.workspaceId) || data.movedFromUid) return;
     const { uid, characterId, intelId } = event.params;
     const typeLabel = INTEL_TYPE_LABEL[data.type];
     await pushDelivery({
@@ -1484,7 +1494,7 @@ exports.pushOnAchievementGranted = onDocumentCreated(
   { document: 'users/{uid}/characters/{characterId}/achievements/{achievementId}', region: REGION },
   async (event) => {
     const data = event.data?.data();
-    if (!data || data.source !== 'admin' || !isId(data.workspaceId)) return;
+    if (!data || data.source !== 'admin' || !isId(data.workspaceId) || data.movedFromUid) return;
     const { uid, characterId } = event.params;
     await pushDelivery({
       uid,
