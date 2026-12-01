@@ -7,6 +7,7 @@ const { beforeEach, describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const fft = require('firebase-functions-test')({ projectId: process.env.GCLOUD_PROJECT });
 const fns = require('../index.js');
+const credentials = require('../credentials.js');
 const { getFirestore } = require('firebase-admin/firestore');
 
 const db = getFirestore();
@@ -23,6 +24,14 @@ async function expectCode(promise, code) {
     return true;
   });
 }
+
+const TAKEN = { 'ocupado@exemplo.com': 'outraConta', 'meu@exemplo.com': UID };
+credentials.setUserLookupForTests(async (email) => {
+  if (TAKEN[email]) return { uid: TAKEN[email], email };
+  const err = new Error('não existe');
+  err.code = 'auth/user-not-found';
+  throw err;
+});
 
 beforeEach(async () => {
   await db.doc(`users/${UID}`).set({ uid: UID, email: LEGACY, masterName: 'RM-USER-01' });
@@ -72,5 +81,22 @@ describe('migração de credenciais de conta antiga', () => {
 
     const again = await call(UID, { action: 'complete' }, { email: 'pessoa@exemplo.com', email_verified: true });
     assert.equal(again.migrated, false, 'idempotente');
+  });
+
+  test('check e start recusam e-mail que já é login de outra conta', async () => {
+    await assert.rejects(call(UID, { action: 'check', pendingEmail: 'Ocupado@Exemplo.com' }, { email: LEGACY }), (err) => {
+      assert.equal(err.code, 'already-exists');
+      assert.equal(err.details?.reason, 'email-in-use');
+      return true;
+    });
+    await expectCode(call(UID, { action: 'start', pendingEmail: 'ocupado@exemplo.com' }, { email: LEGACY }), 'already-exists');
+    const user = (await db.doc(`users/${UID}`).get()).data();
+    assert.equal(user.credentialUpgrade, undefined, 'nada pendente gravado');
+
+    const free = await call(UID, { action: 'check', pendingEmail: 'livre@exemplo.com' }, { email: LEGACY });
+    assert.equal(free.available, true);
+    const own = await call(UID, { action: 'check', pendingEmail: 'meu@exemplo.com' }, { email: LEGACY });
+    assert.equal(own.available, true, 'o próprio uid não conta como outra conta');
+    await expectCode(call(UID, { action: 'check', pendingEmail: 'x@b.com' }, { email: 'real@exemplo.com' }), 'failed-precondition');
   });
 });

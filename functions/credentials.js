@@ -5,18 +5,51 @@
  * cliente (updatePassword + verifyBeforeUpdateEmail) e esta Function só acompanha o
  * processo em users/{uid}, campo que o cliente não pode gravar.
  *
+ * - check: antes de enviar o link, confere se o e-mail novo já pertence a outra conta.
+ *   Com a proteção contra enumeração ligada, verifyBeforeUpdateEmail não acusa erro para
+ *   e-mail em uso: simplesmente não envia o link, e a pessoa ficaria esperando para sempre.
+ *   Só contas antigas, logo depois de reautenticar, chegam aqui.
  * - start: registra o e-mail pendente enquanto o link de confirmação não é clicado.
  * - complete: depois do primeiro login com o e-mail novo e verificado, copia o e-mail
  *   para o perfil, guarda o e-mail interno antigo em legacyEmail e limpa o pendente.
  */
 const { HttpsError } = require('firebase-functions/v2/https');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
+const { getAuth } = require('firebase-admin/auth');
 
 const LEGACY_DOMAIN = '@limboos.local';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 function isLegacyEmail(email) {
   return typeof email === 'string' && email.toLowerCase().endsWith(LEGACY_DOMAIN);
+}
+
+let lookupUserByEmail = (email) => getAuth().getUserByEmail(email);
+
+/** Testes rodam sem o emulador de Auth: injetam a consulta por e-mail. */
+function setUserLookupForTests(fn) {
+  lookupUserByEmail = fn || ((email) => getAuth().getUserByEmail(email));
+}
+
+function readPendingEmail(request) {
+  const pendingEmail = String(request.data?.pendingEmail || '').trim().toLowerCase();
+  if (!EMAIL_RE.test(pendingEmail) || pendingEmail.length > 254 || isLegacyEmail(pendingEmail)) {
+    throw new HttpsError('invalid-argument', 'E-mail inválido.');
+  }
+  return pendingEmail;
+}
+
+/** Recusa e-mail que já é login de outra conta (o link de troca nunca seria enviado). */
+async function assertEmailFree(email, uid) {
+  let existing = null;
+  try {
+    existing = await lookupUserByEmail(email);
+  } catch (err) {
+    if (err?.code !== 'auth/user-not-found') throw err;
+  }
+  if (existing && existing.uid !== uid) {
+    throw new HttpsError('already-exists', 'Esse e-mail já pertence a outra conta.', { reason: 'email-in-use' });
+  }
 }
 
 async function loadActiveUser(request) {
@@ -36,14 +69,20 @@ async function upgradeLegacyCredentials(request) {
   const action = request.data?.action;
   const tokenEmail = (request.auth.token?.email || '').toLowerCase();
 
+  if (action === 'check') {
+    if (!isLegacyEmail(tokenEmail)) {
+      throw new HttpsError('failed-precondition', 'A conta já usa um e-mail real.');
+    }
+    await assertEmailFree(readPendingEmail(request), request.auth.uid);
+    return { available: true };
+  }
+
   if (action === 'start') {
     if (!isLegacyEmail(tokenEmail)) {
       throw new HttpsError('failed-precondition', 'A conta já usa um e-mail real.');
     }
-    const pendingEmail = String(request.data?.pendingEmail || '').trim().toLowerCase();
-    if (!EMAIL_RE.test(pendingEmail) || pendingEmail.length > 254 || isLegacyEmail(pendingEmail)) {
-      throw new HttpsError('invalid-argument', 'E-mail inválido.');
-    }
+    const pendingEmail = readPendingEmail(request);
+    await assertEmailFree(pendingEmail, request.auth.uid);
     if (!snap.exists) {
       throw new HttpsError('failed-precondition', 'Perfil não encontrado.');
     }
@@ -84,4 +123,4 @@ async function upgradeLegacyCredentials(request) {
   throw new HttpsError('invalid-argument', 'Ação inválida.');
 }
 
-module.exports = { upgradeLegacyCredentials, isLegacyEmail, LEGACY_DOMAIN };
+module.exports = { upgradeLegacyCredentials, isLegacyEmail, LEGACY_DOMAIN, setUserLookupForTests };
