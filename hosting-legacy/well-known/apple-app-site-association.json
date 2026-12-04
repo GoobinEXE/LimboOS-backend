@@ -2,7 +2,7 @@
   "applinks": {
     "details": [
       {
-        "appIDs": ["UXJP4APP32.com.limboos.limboOs"],
+        "appIDs": ["UXJP4APP32.com.darkroom.limboos"],
         "components": [{ "/": "/convite/*" }]
       }
     ]
