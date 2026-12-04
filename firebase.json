@@ -12,6 +12,7 @@
   "hosting": [
     {
       "target": "main",
+      "appAssociation": "NONE",
       "public": "dist",
       "ignore": [
         "firebase.json",
@@ -194,6 +195,7 @@
     },
     {
       "target": "legacy",
+      "appAssociation": "NONE",
       "public": "hosting-legacy",
       "redirects": [
         {

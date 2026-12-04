@@ -115,6 +115,96 @@ describe('cadastro com código por e-mail', () => {
     await expectReason(call(fns.completeSignup, signupData(code)), 'deadline-exceeded', 'code-expired');
   });
 
+  test('reenvio troca o código: só o mais novo vale', async () => {
+    await call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' });
+    const first = lastCode();
+    const ref = db.doc(`signupCodes/${sha256(EMAIL)}`);
+    let second = first;
+    while (second === first) {
+      await ref.update({ lastSentAt: Timestamp.fromMillis(Date.now() - 61_000) });
+      await call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' });
+      second = lastCode();
+    }
+    await expectReason(call(fns.completeSignup, signupData(first)), 'permission-denied', 'code-wrong');
+    assert.equal((await call(fns.completeSignup, signupData(second))).created, true);
+  });
+
+  test('se o e-mail novo não sai, o código anterior continua valendo e dá para pedir de novo', async () => {
+    await call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' });
+    const code = lastCode();
+    await db.doc(`signupCodes/${sha256(EMAIL)}`).update({ lastSentAt: Timestamp.fromMillis(Date.now() - 61_000) });
+    process.env.RESEND_API_KEY = 're_teste';
+    process.env.MAIL_FROM = 'LimboOS <teste@exemplo.com>';
+    const realFetch = globalThis.fetch;
+    const keys = [];
+    let failures = Infinity;
+    globalThis.fetch = async (_url, init) => {
+      keys.push(init.headers['Idempotency-Key']);
+      if (failures > 0) {
+        failures -= 1;
+        throw new TypeError('fetch failed');
+      }
+      return new Response('{"id":"1"}', { status: 200 });
+    };
+    try {
+      setSignupDepsForTests({ auth: fakeAuth(), verifyCaptcha: async () => true });
+      await expectReason(call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' }), 'unavailable', 'email-send-failed');
+      assert.equal(keys.length, 3);
+      assert.equal(new Set(keys).size, 1, 'as tentativas usam a mesma chave de idempotência');
+      assert.equal((await call(fns.completeSignup, signupData(code))).created, true);
+      // Uma falha passageira não chega à pessoa.
+      users = {};
+      failures = 1;
+      assert.equal((await call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' })).sent, true);
+    } finally {
+      globalThis.fetch = realFetch;
+      delete process.env.RESEND_API_KEY;
+      delete process.env.MAIL_FROM;
+    }
+  });
+
+  test('com a senha de app preenchida, o código sai pelo Gmail', async () => {
+    process.env.GMAIL_USER = 'conta@gmail.com';
+    process.env.GMAIL_APP_PASSWORD = 'abcd efgh ijkl mnop';
+    const sent = [];
+    const attempts = [];
+    let failure = Object.assign(new Error('rede'), { code: 'ETIMEDOUT' });
+    const mailTransport = (user, pass) => {
+      assert.equal(user, 'conta@gmail.com');
+      assert.equal(pass, 'abcdefghijklmnop', 'espaços da senha de app são ignorados');
+      return {
+        async sendMail(mail) {
+          attempts.push(mail.messageId);
+          if (failure) {
+            const err = failure;
+            if (err.code !== 'EAUTH') failure = null;
+            throw err;
+          }
+          sent.push(mail);
+        },
+      };
+    };
+    try {
+      setSignupDepsForTests({ auth: fakeAuth(), verifyCaptcha: async () => true, mailTransport });
+      await call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' });
+      assert.equal(attempts.length, 2, 'falha de rede é repetida');
+      assert.equal(new Set(attempts).size, 1);
+      assert.equal(sent[0].to, EMAIL);
+      assert.equal(sent[0].from.address, 'conta@gmail.com');
+      const code = sent[0].text.match(/(\d{6})/)[1];
+
+      // Senha recusada: não insiste, e o código anterior continua valendo.
+      await db.doc(`signupCodes/${sha256(EMAIL)}`).update({ lastSentAt: Timestamp.fromMillis(Date.now() - 61_000) });
+      failure = Object.assign(new Error('senha'), { code: 'EAUTH', responseCode: 535 });
+      await expectReason(call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' }), 'unavailable', 'email-send-failed');
+      assert.equal(attempts.length, 3);
+      assert.equal((await call(fns.completeSignup, signupData(code))).created, true);
+    } finally {
+      delete process.env.GMAIL_USER;
+      delete process.env.GMAIL_APP_PASSWORD;
+    }
+  });
+
   test('limita reenvio por e-mail (1 por minuto) e por IP (20 por hora)', async () => {
     await call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' });
     await expectReason(call(fns.requestSignupCode, { email: EMAIL, captchaToken: 'ok' }), 'resource-exhausted', 'cooldown');

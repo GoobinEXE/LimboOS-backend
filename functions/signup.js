@@ -2,16 +2,17 @@
  * Cadastro com e-mail e senha, com prova de que o e-mail existe e é da pessoa:
  *
  * 1. requestSignupCode: confere o reCAPTCHA (Google, v2) no servidor, aplica limites por
- *    e-mail e por IP e envia um código de 6 dígitos ao e-mail pelo Resend. Se o e-mail já
+ *    e-mail e por IP e envia um código de 6 dígitos ao e-mail (Gmail ou Resend). Se o e-mail já
  *    é login de uma conta confirmada, envia um aviso "você já tem conta" no lugar do
  *    código; a resposta é a mesma nos dois casos, para a tela não revelar quem é cadastrado.
  * 2. completeSignup: confere o código (10 minutos, 5 tentativas) e cria a conta com o
  *    e-mail já confirmado. Uma conta antiga do mesmo e-mail que nunca foi confirmada é
  *    reaproveitada (mesmo uid): quem recebeu o código provou que o e-mail é seu.
  *
- * Configuração em backend/functions/.env (fora do git): RECAPTCHA_SECRET, RESEND_API_KEY e
- * MAIL_FROM (ex.: "LimboOS <nao-responda@seudominio.com.br>"). No emulador, sem chaves, o
- * reCAPTCHA usa a chave de teste do Google e o código sai no log do servidor.
+ * Configuração em backend/functions/.env (fora do git): RECAPTCHA_SECRET e o envio de e-mail.
+ * Com GMAIL_USER e GMAIL_APP_PASSWORD o código sai por essa conta do Gmail; sem eles, sai pelo
+ * Resend (RESEND_API_KEY e MAIL_FROM, que exige domínio verificado). No emulador, sem chaves,
+ * o reCAPTCHA usa a chave de teste do Google e o código sai no log do servidor.
  */
 const crypto = require('node:crypto');
 const { HttpsError } = require('firebase-functions/v2/https');
@@ -26,6 +27,8 @@ const RESEND_COOLDOWN_MS = 60 * 1000;
 const MAX_SENDS_PER_EMAIL_HOUR = 5;
 const MAX_SENDS_PER_IP_HOUR = 20;
 const HOUR_MS = 60 * 60 * 1000;
+const MAIL_ATTEMPTS = 3;
+const MAIL_TIMEOUT_MS = 8000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const LEGACY_DOMAIN = '@limboos.local';
 /** Chave secreta de teste do Google: aceita qualquer resposta. Só no emulador. */
@@ -38,7 +41,8 @@ const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex'
 let deps = {
   auth: () => getAuth(),
   verifyCaptcha: verifyRecaptcha,
-  sendMail: sendWithResend,
+  sendMail: sendSignupMail,
+  mailTransport: gmailTransport,
 };
 
 /** Os testes do emulador injetam Auth, reCAPTCHA e envio de e-mail. */
@@ -46,7 +50,8 @@ function setSignupDepsForTests(overrides = {}) {
   deps = {
     auth: overrides.auth ? () => overrides.auth : () => getAuth(),
     verifyCaptcha: overrides.verifyCaptcha || verifyRecaptcha,
-    sendMail: overrides.sendMail || sendWithResend,
+    sendMail: overrides.sendMail || sendSignupMail,
+    mailTransport: overrides.mailTransport || gmailTransport,
   };
 }
 
@@ -62,26 +67,81 @@ async function verifyRecaptcha(token, ip) {
   return data.success === true;
 }
 
-async function sendWithResend({ to, subject, html, text }) {
-  const key = process.env.RESEND_API_KEY;
-  const from = process.env.MAIL_FROM;
-  if (!key || !from) {
-    if (isEmulator()) {
-      logger.info(`[signup] e-mail para ${to}: ${subject}\n${text}`);
-      return;
-    }
-    throw new HttpsError('failed-precondition', 'O envio de e-mails ainda não está configurado.', { reason: 'email-not-configured' });
+/** Escolhe o provedor pelo .env: Gmail quando a senha de app está preenchida, senão Resend. */
+async function sendSignupMail(mail) {
+  const gmailUser = (process.env.GMAIL_USER || '').trim();
+  // O Google mostra a senha de app em quatro blocos separados por espaço.
+  const gmailPass = (process.env.GMAIL_APP_PASSWORD || '').replace(/\s/g, '');
+  if (gmailUser && gmailPass) return sendWithGmail(mail, gmailUser, gmailPass);
+  if (process.env.RESEND_API_KEY && process.env.MAIL_FROM) return sendWithResend(mail);
+  if (isEmulator()) {
+    logger.info(`[signup] e-mail para ${mail.to}: ${mail.subject}\n${mail.text}`);
+    return undefined;
   }
-  const res = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ from, to: [to], subject, html, text, reply_to: SUPPORT_EMAIL }),
+  throw new HttpsError('failed-precondition', 'O envio de e-mails ainda não está configurado.', { reason: 'email-not-configured' });
+}
+
+/** Repete as falhas passageiras. `attempt` devolve true (enviado), 'retry' ou 'stop'. */
+async function withMailRetries(attempt) {
+  for (let n = 1; n <= MAIL_ATTEMPTS; n += 1) {
+    const result = await attempt();
+    if (result === true) return;
+    if (result === 'stop') break;
+    if (n < MAIL_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, 400 * n));
+  }
+  throw new HttpsError('unavailable', 'Não foi possível enviar o e-mail agora. Tente de novo em instantes.', { reason: 'email-send-failed' });
+}
+
+function gmailTransport(user, pass) {
+  return require('nodemailer').createTransport({
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
+    auth: { user, pass },
+    connectionTimeout: MAIL_TIMEOUT_MS,
+    greetingTimeout: MAIL_TIMEOUT_MS,
+    socketTimeout: MAIL_TIMEOUT_MS,
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => '');
-    logger.error('[signup] Resend recusou o envio', res.status, detail.slice(0, 300));
-    throw new HttpsError('unavailable', 'Não foi possível enviar o e-mail agora. Tente de novo em instantes.', { reason: 'email-send-failed' });
-  }
+}
+
+async function sendWithGmail({ to, subject, html, text }, user, pass) {
+  const transport = deps.mailTransport(user, pass);
+  // O mesmo Message-ID em todas as tentativas: se a resposta se perder, o Gmail reconhece a repetição.
+  const messageId = `<${crypto.randomUUID()}@${user.split('@')[1]}>`;
+  await withMailRetries(async () => {
+    try {
+      await transport.sendMail({ from: { name: 'LimboOS', address: user }, to, subject, html, text, replyTo: SUPPORT_EMAIL, messageId });
+      return true;
+    } catch (err) {
+      const status = Number(err?.responseCode || 0);
+      logger.error('[signup] o Gmail não enviou', err?.code, status);
+      // 5xx é recusa definitiva: senha de app inválida, limite diário ou destinatário recusado.
+      return status >= 500 || err?.code === 'EAUTH' ? 'stop' : 'retry';
+    }
+  });
+}
+
+async function sendWithResend({ to, subject, html, text }) {
+  // A mesma chave em todas as tentativas: se a resposta se perder, o Resend não manda o e-mail duas vezes.
+  const idempotencyKey = crypto.randomUUID();
+  const body = JSON.stringify({ from: process.env.MAIL_FROM, to: [to], subject, html, text, reply_to: SUPPORT_EMAIL });
+  await withMailRetries(async () => {
+    try {
+      const res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'content-type': 'application/json', 'Idempotency-Key': idempotencyKey },
+        body,
+        signal: AbortSignal.timeout(MAIL_TIMEOUT_MS),
+      });
+      if (res.ok) return true;
+      const detail = await res.text().catch(() => '');
+      logger.error('[signup] Resend recusou o envio', res.status, detail.slice(0, 300));
+      return res.status === 429 || res.status >= 500 ? 'retry' : 'stop';
+    } catch (err) {
+      logger.warn('[signup] falha de conexão com o Resend', err?.cause?.code || err?.name);
+      return 'retry';
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +234,24 @@ function isTaken(user) {
   return user.providerData.some((p) => p.providerId !== 'password');
 }
 
+/**
+ * O e-mail novo não saiu: o código que a pessoa já tem volta a valer e ela pode pedir
+ * outro sem esperar. A contagem por hora fica, para a falha não abrir envio sem limite.
+ */
+async function restorePreviousCode(db, codeRef, salt, previous) {
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(codeRef);
+    if (!snap.exists || snap.data().salt !== salt) return;
+    tx.update(codeRef, {
+      codeHash: previous?.codeHash ?? null,
+      salt: previous?.salt ?? salt,
+      expiresAt: previous?.expiresAt ?? Timestamp.fromMillis(0),
+      attempts: previous?.attempts ?? 0,
+      lastSentAt: previous?.lastSentAt ?? Timestamp.fromMillis(0),
+    });
+  }).catch((err) => logger.error('[signup] não foi possível restaurar o código anterior', err));
+}
+
 async function requestSignupCode(request) {
   const db = getFirestore();
   const email = readEmail(request.data?.email);
@@ -193,7 +271,7 @@ async function requestSignupCode(request) {
   const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
   const salt = crypto.randomBytes(16).toString('hex');
 
-  await db.runTransaction(async (tx) => {
+  const previous = await db.runTransaction(async (tx) => {
     const [codeSnap, ipSnap] = await Promise.all([tx.get(codeRef), ipRef ? tx.get(ipRef) : Promise.resolve(null)]);
     const data = codeSnap.exists ? codeSnap.data() : null;
     const last = data?.lastSentAt?.toMillis?.() ?? 0;
@@ -218,9 +296,15 @@ async function requestSignupCode(request) {
       lastSentAt: Timestamp.fromMillis(now),
     });
     if (ipRef) tx.set(ipRef, ipWindow);
+    return data;
   });
 
-  await deps.sendMail({ to: email, ...(taken ? alreadyRegisteredMail() : codeMail(code)) });
+  try {
+    await deps.sendMail({ to: email, ...(taken ? alreadyRegisteredMail() : codeMail(code)) });
+  } catch (err) {
+    await restorePreviousCode(db, codeRef, salt, previous);
+    throw err;
+  }
   return { sent: true, cooldownSeconds: RESEND_COOLDOWN_MS / 1000, expiresInSeconds: CODE_TTL_MS / 1000 };
 }
 
