@@ -191,6 +191,7 @@ describe('cadastro com código por e-mail', () => {
       assert.equal(new Set(attempts).size, 1);
       assert.equal(sent[0].to, EMAIL);
       assert.equal(sent[0].from.address, 'conta@gmail.com');
+      assert.equal(sent[0].replyTo, undefined, 'a resposta volta para a conta que enviou');
       const code = sent[0].text.match(/(\d{6})/)[1];
 
       // Senha recusada: não insiste, e o código anterior continua valendo.

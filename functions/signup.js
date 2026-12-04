@@ -33,7 +33,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const LEGACY_DOMAIN = '@limboos.local';
 /** Chave secreta de teste do Google: aceita qualquer resposta. Só no emulador. */
 const RECAPTCHA_TEST_SECRET = '6LeIxAcTAAAAAGG-vFI1TnRWxMZNFuojJ4WifJWe';
-const SUPPORT_EMAIL = 'marcelop.smile@gmail.com';
+const SITE_URL = 'https://limboos.web.app';
 
 const isEmulator = () => process.env.FUNCTIONS_EMULATOR === 'true';
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
@@ -110,7 +110,7 @@ async function sendWithGmail({ to, subject, html, text }, user, pass) {
   const messageId = `<${crypto.randomUUID()}@${user.split('@')[1]}>`;
   await withMailRetries(async () => {
     try {
-      await transport.sendMail({ from: { name: 'LimboOS', address: user }, to, subject, html, text, replyTo: SUPPORT_EMAIL, messageId });
+      await transport.sendMail({ from: { name: 'LimboOS', address: user }, to, subject, html, text, messageId });
       return true;
     } catch (err) {
       const status = Number(err?.responseCode || 0);
@@ -124,7 +124,7 @@ async function sendWithGmail({ to, subject, html, text }, user, pass) {
 async function sendWithResend({ to, subject, html, text }) {
   // A mesma chave em todas as tentativas: se a resposta se perder, o Resend não manda o e-mail duas vezes.
   const idempotencyKey = crypto.randomUUID();
-  const body = JSON.stringify({ from: process.env.MAIL_FROM, to: [to], subject, html, text, reply_to: SUPPORT_EMAIL });
+  const body = JSON.stringify({ from: process.env.MAIL_FROM, to: [to], subject, html, text });
   await withMailRetries(async () => {
     try {
       const res = await fetch('https://api.resend.com/emails', {
@@ -162,7 +162,7 @@ function mailLayout({ preheader, title, body, footnote }) {
 <h1 style="margin:0 0 14px;font-family:${FONT};font-size:21px;line-height:1.3;font-weight:700;color:#e8e4dc;">${title}</h1>
 ${body}
 </td></tr>
-<tr><td style="padding:20px 4px 0;font-family:${FONT};font-size:12px;line-height:1.6;color:#6f6c67;">${footnote}<br>Dúvidas: <a href="mailto:${SUPPORT_EMAIL}" style="color:#6f6c67;">${SUPPORT_EMAIL}</a>.</td></tr>
+<tr><td style="padding:20px 4px 0;font-family:${FONT};font-size:12px;line-height:1.6;color:#6f6c67;">${footnote}<br>Mensagem automática do LimboOS, <a href="${SITE_URL}" style="color:#6f6c67;">limboos.web.app</a>.</td></tr>
 </table></td></tr></table></body></html>`;
 }
 
