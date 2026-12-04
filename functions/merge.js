@@ -216,14 +216,20 @@ async function moveMemberships(db, sourceUid, targetUid, idMapByWs, recomputeRos
   return wsIds.size;
 }
 
-/** Aparelhos (push) e histórico de aceites também passam para o destino. */
+/** Aparelhos (push), bloqueios e histórico de aceites também passam para o destino. */
 async function moveAccountExtras(db, sourceUid, targetUid) {
-  const [devices, acceptances] = await Promise.all([
+  const [devices, acceptances, blocks] = await Promise.all([
     db.collection(`users/${sourceUid}/devices`).get(),
     db.collection(`users/${sourceUid}/legalAcceptances`).get(),
+    db.collection(`users/${sourceUid}/blocks`).get(),
   ]);
   const ops = [];
   devices.forEach((d) => ops.push((b) => b.set(db.doc(`users/${targetUid}/devices/${d.id}`), d.data(), { merge: true })));
+  blocks.forEach((d) => {
+    // A própria mesa não pode ficar bloqueada depois da junção.
+    if (d.data()?.kind === 'table' && d.data()?.wsId === targetUid) return;
+    ops.push((b) => b.set(db.doc(`users/${targetUid}/blocks/${d.id}`), d.data(), { merge: true }));
+  });
   acceptances.forEach((d) => ops.push((b) => b.set(
     db.doc(`users/${targetUid}/legalAcceptances/merged-${sourceUid}-${d.id}`),
     { ...d.data(), mergedFromUid: sourceUid },

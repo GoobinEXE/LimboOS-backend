@@ -367,4 +367,7 @@ async function completeSignup(request) {
   return { created: true };
 }
 
-module.exports = { requestSignupCode, completeSignup, setSignupDepsForTests, CODE_TTL_MS, MAX_CODE_ATTEMPTS };
+/** Envio e moldura reaproveitados pelos avisos de denúncia (safety.js). */
+const sendMail = (mail) => deps.sendMail(mail);
+
+module.exports = { sendMail, mailLayout, para, requestSignupCode, completeSignup, setSignupDepsForTests, CODE_TTL_MS, MAX_CODE_ATTEMPTS };

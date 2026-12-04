@@ -185,13 +185,14 @@ async function exportMyData(request) {
   const memberships = await userRef.collection('memberships').get();
   const foreignIds = memberships.docs.map((m) => m.id).filter((wsId) => wsId !== uid);
 
-  const [account, profile, foreign, ownWorkspace, profilePhotos, ownMedia] = await Promise.all([
+  const [account, profile, foreign, ownWorkspace, profilePhotos, ownMedia, reports] = await Promise.all([
     authRecord(uid),
     dumpDoc(userRef),
     Promise.all(foreignIds.map((wsId) => dumpForeignWorkspace(db, wsId, uid))),
     dumpOwnWorkspace(db, uid),
     listFiles(`profilePhotos/${uid}/`),
     listFiles(`workspaces/${uid}/`),
+    db.collection('reports').where('reporterUid', '==', uid).get(),
   ]);
 
   return {
@@ -207,6 +208,10 @@ async function exportMyData(request) {
     profile,
     tablesOfOtherGms: foreign,
     ownWorkspace,
+    // Sem a conta denunciada nem o trecho copiado, que são dados de outra pessoa.
+    reportsMade: plainDocs(reports).map(({ id, kind, reason, note, workspaceName, status, createdAt }) => ({
+      id, kind, reason, note, workspaceName, status, createdAt,
+    })),
     files: { profilePhotos, ownWorkspaceMedia: ownMedia },
   };
 }

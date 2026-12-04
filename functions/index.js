@@ -17,6 +17,7 @@ const dataExport = require('./dataExport');
 const { ageBracket } = require('./legalAge');
 const { createCodeAttemptLimiter } = require('./codeAttempts');
 const signup = require('./signup');
+const { createSafetyFunctions, tableBlockId } = require('./safety');
 
 initializeApp();
 
@@ -315,7 +316,7 @@ exports.provisionUserProfile = onCall({ region: REGION }, async (request) => {
  * Versões em vigor dos Termos de Uso e da Política de Privacidade. Precisam bater com
  * TERMS_VERSION e PRIVACY_VERSION em src/legal/legal.ts.
  */
-const LEGAL_VERSIONS = { terms: '2026-11-28.2', privacy: '2026-11-28.2' };
+const LEGAL_VERSIONS = { terms: '2026-12-04.1', privacy: '2026-12-04.1' };
 
 /**
  * Registra o aceite dos documentos legais em users/{uid}.legal. O cliente não grava
@@ -770,6 +771,10 @@ exports.acceptInvite = onCall({ region: REGION }, async (request) => {
       throw new HttpsError('not-found', 'A campanha deste convite não existe mais.');
     }
     const workspaceName = wsSnap.data()?.name || '';
+    const blockSnap = await tx.get(db.doc(`users/${uid}/blocks/${tableBlockId(wsId)}`));
+    if (blockSnap.exists) {
+      throw new HttpsError('failed-precondition', 'Você bloqueou esta mesa.', { reason: 'table-blocked' });
+    }
 
     if (kind === 'cogm') {
       if (uid === wsId) {
@@ -903,13 +908,12 @@ exports.removeCoGm = onCall({ region: REGION }, async (request) => {
   return { success: true, removed: true, remaining };
 });
 
-/** Dono tira um jogador da mesa: sai do roster e dos esquadrões; os agentes ficam arquivados. */
-exports.removePlayer = onCall({ region: REGION }, async (request) => {
-  const { wsId, uid } = request.data || {};
-  await assertWorkspaceOwner(request, wsId);
-  requireId(uid, 'uid');
+/**
+ * Tira o jogador da mesa: sai do roster e dos esquadrões e os agentes ficam arquivados.
+ * extraWrites entra no mesmo lote. Devolve quantos agentes foram arquivados.
+ */
+async function detachPlayer(wsId, uid, extraWrites = () => undefined) {
   const db = getFirestore();
-
   const [groupsSnap, charsSnap] = await Promise.all([
     db.collection(`workspaces/${wsId}/groups`).where('memberUids', 'array-contains', uid).get(),
     db.collection(`users/${uid}/characters`).where('workspaceId', '==', wsId).get(),
@@ -931,15 +935,35 @@ exports.removePlayer = onCall({ region: REGION }, async (request) => {
     isPlayer: false,
     updatedAt: FieldValue.serverTimestamp(),
   }, { merge: true });
+  extraWrites(batch);
   await batch.commit();
+  return charsSnap.size;
+}
 
+/** Dono tira um jogador da mesa. */
+exports.removePlayer = onCall({ region: REGION }, async (request) => {
+  const { wsId, uid } = request.data || {};
+  await assertWorkspaceOwner(request, wsId);
+  requireId(uid, 'uid');
+  const characters = await detachPlayer(wsId, uid);
   await workspaceLog(wsId, {
     category: 'player_removed',
     uid: request.auth.uid,
-    metadata: { targetUid: uid, characters: charsSnap.size },
+    metadata: { targetUid: uid, characters },
   });
   return { success: true };
 });
+
+// Denunciar, sair da mesa e bloquear (safety.js).
+const safety = createSafetyFunctions({
+  assertActiveAuth, getGmAccess, requireId, isId, hashToken, detachPlayer, workspaceLog, displayNameOf,
+});
+exports.reportContent = onCall({ region: REGION }, (request) => safety.reportContent(request));
+exports.leaveTable = onCall({ region: REGION }, (request) => safety.leaveTable(request));
+exports.maintainReports = onSchedule(
+  { schedule: 'every day 08:00', region: REGION, timeZone: 'America/Sao_Paulo' },
+  async () => { await safety.maintainReports(); },
+);
 
 /** Dono cria um agente extra para um jogador que já está na mesa. */
 exports.gmCreateCharacter = onCall({ region: REGION }, async (request) => {

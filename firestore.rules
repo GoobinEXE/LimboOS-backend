@@ -477,6 +477,11 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Denúncias (reportContent): só Cloud Functions.
+    match /reports/{reportId} {
+      allow read, write: if false;
+    }
+
     // Controle de frequência da exportação de dados (Function exportMyData).
     match /dataExports/{uid} {
       allow read, write: if false;
@@ -532,6 +537,22 @@ service cloud.firestore {
           && request.resource.data.platform in ['ios', 'android']
           && request.resource.data.enabled is bool
           && request.resource.data.get('badge', 0) == 0;
+      }
+
+      // Bloqueios da pessoa: contatos do SMS (criados pelo app) e mesas (Function
+      // leaveTable). A própria pessoa desfaz qualquer um.
+      match /blocks/{blockId} {
+        allow read, delete: if isSelf(userId);
+        allow create, update: if isSelf(userId) && isActive()
+          && request.resource.data.keys().hasOnly(['kind', 'wsId', 'targetId', 'label', 'createdAt'])
+          && request.resource.data.kind == 'contact'
+          && request.resource.data.wsId is string
+          && request.resource.data.targetId is string
+          && request.resource.data.targetId.size() > 0
+          && request.resource.data.targetId.size() <= 128
+          && blockId == 'contact_' + request.resource.data.targetId
+          && request.resource.data.get('label', '') is string
+          && request.resource.data.get('label', '').size() <= 120;
       }
 
       // Histórico de aceites dos Termos e da Política (Function acceptLegalTerms).

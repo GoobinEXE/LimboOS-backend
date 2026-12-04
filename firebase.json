@@ -61,6 +61,10 @@
           "destination": "/index.html"
         },
         {
+          "source": "/suporte",
+          "destination": "/index.html"
+        },
+        {
           "source": "/conta/**",
           "destination": "/index.html"
         },

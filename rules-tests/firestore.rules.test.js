@@ -664,3 +664,28 @@ describe('exclusão de conta', () => {
     await assertFails(setDoc(doc(db(PLAYER), `dataExports/${PLAYER}`), { lastExportAt: new Date(0) }));
   });
 });
+
+describe('bloqueios e denúncias', () => {
+  const block = (targetId, extra = {}) => ({ kind: 'contact', wsId: A, targetId, label: 'Sombra', createdAt: serverTimestamp(), ...extra });
+
+  test('a pessoa bloqueia, lê e desbloqueia contato; ninguém mais vê', async () => {
+    const path = `users/${PLAYER}/blocks/contact_npc-1`;
+    await assertSucceeds(setDoc(doc(db(PLAYER), path), block('npc-1')));
+    await assertSucceeds(get(PLAYER, path));
+    await assertFails(get(A, path));
+    await assertFails(setDoc(doc(db(A), path), block('npc-1')));
+    await assertSucceeds(deleteDoc(doc(db(PLAYER), path)));
+  });
+
+  test('bloqueio de mesa só nasce pela Function, e id e campos precisam bater', async () => {
+    await assertFails(setDoc(doc(db(PLAYER), `users/${PLAYER}/blocks/table_${A}`), block(A, { kind: 'table' })));
+    await assertFails(setDoc(doc(db(PLAYER), `users/${PLAYER}/blocks/contact_x`), block('y')));
+    await assertFails(setDoc(doc(db(PLAYER), `users/${PLAYER}/blocks/contact_x`), block('x', { extra: 1 })));
+  });
+
+  test('denúncias são fechadas ao cliente', async () => {
+    await assertFails(get(PLAYER, 'reports/r1'));
+    await assertFails(get('platform', 'reports/r1'));
+    await assertFails(setDoc(doc(db(PLAYER), 'reports/r1'), { reason: 'other' }));
+  });
+});

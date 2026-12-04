@@ -395,7 +395,7 @@ describe('admin da plataforma', () => {
 });
 
 describe('aceite dos termos', () => {
-  const VERSIONS = { termsVersion: '2026-11-28.2', privacyVersion: '2026-11-28.2' };
+  const VERSIONS = { termsVersion: '2026-12-04.1', privacyVersion: '2026-12-04.1' };
   const year = new Date().getUTCFullYear();
   const ADULT = { birthDay: 1, birthMonth: 1, birthYear: year - 30 };
   const TEEN = { birthDay: 1, birthMonth: 1, birthYear: year - 15 };
@@ -620,7 +620,7 @@ describe('exclusão da conta pelo próprio usuário', () => {
   test('jogador sai da mesa e perde agentes, progresso e aparelhos; o aceite vai para o arquivo', async () => {
     const characterId = await joinPlayer();
     await joinCoGm();
-    await call(fns.acceptLegalTerms, PLAYER, { termsVersion: '2026-11-28.2', privacyVersion: '2026-11-28.2', birthMonth: 1, birthYear: 1990 });
+    await call(fns.acceptLegalTerms, PLAYER, { termsVersion: '2026-12-04.1', privacyVersion: '2026-12-04.1', birthMonth: 1, birthYear: 1990 });
     await db.doc(`users/${PLAYER}/characters/${characterId}/intel/m-x`).set({ unlockedAt: new Date() });
     await db.doc(`users/${PLAYER}/characters/${characterId}/achievements/a1`).set({ workspaceId: A });
     await db.doc(`users/${PLAYER}/devices/d1`).set({ token: 't', platform: 'ios', enabled: true });
@@ -802,5 +802,101 @@ describe('exportação dos dados da conta', () => {
     assert.equal(group.memberUids, undefined);
     assert.equal(group.characterSlots, undefined);
     assert.ok(!JSON.stringify(out.ownWorkspace).includes(PLAYER), 'não traz o jogador da mesa');
+  });
+});
+
+describe('denunciar, sair e bloquear', () => {
+  const { setSignupDepsForTests } = require('../signup');
+  let mails;
+
+  beforeEach(() => {
+    mails = [];
+    process.env.REPORTS_TO = 'equipe@exemplo.com';
+    setSignupDepsForTests({ sendMail: async (mail) => { mails.push(mail); } });
+  });
+  after(() => {
+    delete process.env.REPORTS_TO;
+    setSignupDepsForTests();
+  });
+
+  async function seedChat(characterId) {
+    const messages = db.collection(`workspaces/${A}/groups/g-x/messages`);
+    await messages.add({ senderId: 'npc-1', senderName: 'Sombra', text: 'para <b>todos</b>', createdAt: Timestamp.fromMillis(1) });
+    await messages.add({ senderId: 'npc-1', senderName: 'Sombra', text: 'para você', recipientId: characterId, createdAt: Timestamp.fromMillis(2) });
+    await messages.add({ senderId: 'npc-1', senderName: 'Sombra', text: 'segredo de outro', recipientId: 'outro', createdAt: Timestamp.fromMillis(3) });
+  }
+
+  test('denúncia de contato copia só o que a pessoa podia ler e avisa por e-mail', async () => {
+    const characterId = await joinPlayer();
+    await seedChat(characterId);
+    await call(fns.reportContent, PLAYER, {
+      wsId: A, kind: 'contact', targetId: 'npc-1', groupId: 'g-x', characterId, reason: 'harassment', note: ' relato ',
+    });
+    const [report] = (await db.collection('reports').get()).docs.map((d) => d.data());
+    assert.deepEqual(report.excerpts, ['para <b>todos</b>', 'para você']);
+    assert.equal(report.reportedUid, A);
+    assert.equal(report.reporterUid, PLAYER);
+    assert.equal(report.note, 'relato');
+    assert.equal(report.emailed, true);
+    assert.equal(mails[0].to, 'equipe@exemplo.com');
+    assert.ok(!mails[0].html.includes('<b>todos'));
+  });
+
+  test('contato que é agente de outro jogador aponta a conta dele', async () => {
+    const characterId = await joinPlayer();
+    await db.doc(`workspaces/${A}/groups/g-x`).update({
+      characterSlots: [{ uid: PLAYER, characterId }, { uid: 'vizinho', characterId: 'char-v' }],
+      memberUids: [PLAYER, 'vizinho'],
+    });
+    await call(fns.reportContent, PLAYER, { wsId: A, kind: 'contact', targetId: 'char-v', groupId: 'g-x', characterId, reason: 'hate' });
+    assert.equal((await db.collection('reports').get()).docs[0].data().reportedUid, 'vizinho');
+  });
+
+  test('falha no e-mail guarda a denúncia e a rotina diária reenvia e apaga as vencidas', async () => {
+    await joinPlayer();
+    setSignupDepsForTests({ sendMail: async () => { throw new Error('fora do ar'); } });
+    await call(fns.reportContent, PLAYER, { wsId: A, kind: 'table', reason: 'other' });
+    await db.doc('reports/velha').set({ purgeAfter: Timestamp.fromMillis(1), emailed: true });
+    setSignupDepsForTests({ sendMail: async (mail) => { mails.push(mail); } });
+    await fft.wrap(fns.maintainReports)({});
+    const docs = (await db.collection('reports').get()).docs;
+    assert.equal(docs.length, 1);
+    assert.equal(docs[0].data().emailed, true);
+    assert.equal(mails.length, 1);
+  });
+
+  test('quem está fora da mesa, motivo inválido e excesso são recusados', async () => {
+    await expectCode(call(fns.reportContent, B, { wsId: A, kind: 'table', reason: 'other' }), 'permission-denied');
+    await expectCode(call(fns.reportContent, null, { wsId: A, kind: 'table', reason: 'other' }), 'unauthenticated');
+    await joinPlayer();
+    await expectCode(call(fns.reportContent, PLAYER, { wsId: A, kind: 'table', reason: 'toString' }), 'invalid-argument');
+    for (let i = 0; i < 10; i += 1) await call(fns.reportContent, PLAYER, { wsId: A, kind: 'table', reason: 'other' });
+    await expectCode(call(fns.reportContent, PLAYER, { wsId: A, kind: 'table', reason: 'other' }), 'resource-exhausted');
+  });
+
+  test('sair da mesa arquiva o agente e um convite novo volta a funcionar', async () => {
+    const characterId = await joinPlayer();
+    await call(fns.leaveTable, PLAYER, { wsId: A });
+    assert.equal((await db.doc(`workspaces/${A}/players/${PLAYER}`).get()).exists, false);
+    assert.equal((await db.doc(`users/${PLAYER}/characters/${characterId}`).get()).data().archived, true);
+    const group = (await db.doc(`workspaces/${A}/groups/g-x`).get()).data();
+    assert.deepEqual([group.memberUids, group.characterSlots], [[], []]);
+    await expectCode(call(fns.leaveTable, PLAYER, { wsId: A }), 'failed-precondition');
+    assert.notEqual(await joinPlayer(), characterId);
+  });
+
+  test('mesa bloqueada recusa convite até a pessoa desbloquear', async () => {
+    await joinPlayer();
+    await call(fns.leaveTable, PLAYER, { wsId: A, block: true });
+    await assert.rejects(joinPlayer(), (err) => err.details?.reason === 'table-blocked');
+    await db.doc(`users/${PLAYER}/blocks/table_${A}`).delete();
+    await joinPlayer();
+  });
+
+  test('bloquear a mesa tira também a co-mestria; a própria mesa não pode ser bloqueada', async () => {
+    await joinCoGm();
+    await call(fns.leaveTable, COGM, { wsId: A, block: true });
+    assert.equal((await db.doc(`workspaces/${A}/members/${COGM}`).get()).exists, false);
+    await expectCode(call(fns.leaveTable, A, { wsId: A, block: true }), 'invalid-argument');
   });
 });

@@ -203,6 +203,8 @@ async function deleteMyAccount(request) {
   const userSnap = await userRef.get();
   const email = request.auth.token?.email || (userSnap.exists ? userSnap.data()?.email : null) || null;
 
+  // A denúncia continua para análise, sem dizer quem a fez.
+  await patchQuery(db, db.collection('reports').where('reporterUid', '==', uid), { reporterUid: DELETED_USER });
   const archived = await archiveLegalAcceptances(db, uid, email);
   const leftWorkspaces = await leaveOtherWorkspaces(db, uid);
   const ownWorkspace = await db.doc(`workspaces/${uid}`).get();
