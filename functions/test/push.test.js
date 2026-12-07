@@ -115,10 +115,11 @@ describe('entregas automáticas', () => {
     assert.equal(log.docs[0].data().sent, 1);
   });
 
-  test('desbloqueio do próprio jogador não notifica', async () => {
+  test('desbloqueio do próprio jogador também notifica, marcado como player', async () => {
     await db.doc(intelPath).set({ intelId: 'm1', workspaceId: A, source: 'player' });
     await fire(fns.pushOnIntelGranted, intelPath, intelParams);
-    assert.equal(sentMessages.length, 0);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].data.source, 'player');
   });
 
   test('preferência desligada bloqueia a categoria', async () => {
@@ -154,6 +155,23 @@ describe('entregas automáticas', () => {
     await db.doc(path).set({ achievementId: 'a1', workspaceId: A, source: 'admin' });
     await fire(fns.pushOnAchievementGranted, path, { uid: P1, characterId: 'c1', achievementId: 'a1__X' });
     assert.equal(sentMessages[0].data.achievementId, 'a1');
+    assert.equal(sentMessages[0].data.source, 'admin');
+  });
+
+  test('conquista ganha pelo próprio jogador notifica', async () => {
+    const path = `users/${P1}/characters/c1/achievements/a2__X`;
+    await db.doc(path).set({ achievementId: 'a2', workspaceId: A, source: 'player' });
+    await fire(fns.pushOnAchievementGranted, path, { uid: P1, characterId: 'c1', achievementId: 'a2__X' });
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].data.category, 'achievements');
+    assert.equal(sentMessages[0].data.source, 'player');
+  });
+
+  test('conquista copiada ao mover agente não notifica', async () => {
+    const path = `users/${P1}/characters/c1/achievements/a3__X`;
+    await db.doc(path).set({ achievementId: 'a3', workspaceId: A, source: 'player', movedFromUid: P2 });
+    await fire(fns.pushOnAchievementGranted, path, { uid: P1, characterId: 'c1', achievementId: 'a3__X' });
+    assert.equal(sentMessages.length, 0);
   });
 
   test('vídeo sem intel notifica uma vez por transmissão', async () => {

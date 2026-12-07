@@ -16,6 +16,7 @@ const {
   buildPublicSlotPayload,
 } = require('./oracleEngine');
 const { createCodeAttemptLimiter } = require('./codeAttempts');
+const { sendToUser, logPush } = require('./push');
 
 function cleanStringMap(raw, allowedKeys, maxLen = 1000) {
   const out = {};
@@ -103,6 +104,48 @@ function makeAudit(kind, message, extra = {}) {
 }
 
 
+// Campos de resposta de uma vaga. Desqualificar e resetar guardam todos eles.
+const ATTEMPT_KEYS = [
+  'linkedUid',
+  'createdCharacterId',
+  'createdCharacterName',
+  'intakeData',
+  'answers',
+  'selectedWordIds',
+  'scores',
+  'ranking',
+  'wordHits',
+  'wordPositions',
+  'matchedPairs',
+  'assignedSheetId',
+  'affinityScore',
+  'isUnexpectedAssignment',
+  'customFlavor',
+  'submittedAt',
+  'flavorUpdatedAt',
+  'disqualification',
+];
+const MAX_PREVIOUS_ATTEMPTS = 10;
+
+/** Cópia das respostas de uma vaga, para o histórico em previousAttempts. */
+function snapshotAttempt(slot, extra = {}) {
+  const out = { status: slot.status || 'pending' };
+  for (const key of ATTEMPT_KEYS) {
+    if (slot[key] !== undefined) out[key] = slot[key];
+  }
+  return stripUndefined({ ...out, ...extra });
+}
+
+function hasAnswers(slot) {
+  return Boolean(slot && (slot.submittedAt || slot.linkedUid || slot.intakeData || slot.answers));
+}
+
+/** Vagas que contam para a mesa (as desqualificadas ficam de fora). */
+function activeSlots(slotsMap) {
+  return Object.values(slotsMap || {}).filter((s) => s && s.status !== 'disqualified');
+}
+
+
 // Validade das sessões novas. Sessões antigas, sem expiresAt, não expiram.
 const SESSION_DEFAULT_DAYS = 60;
 const SESSION_MAX_DAYS = 365;
@@ -166,6 +209,44 @@ function createOracleFunctions(deps) {
     const { wsId, sessionId, slotCode } = codeSnap.data() || {};
     if (!wsId || !sessionId || !slotCode) return null;
     return { wsId, sessionId, slotCode, codeHash };
+  }
+
+  /**
+   * Avisa cada jogador cuja ficha acabou de ser designada. O toque abre /oraculo/{código}
+   * com a ficha, as respostas e o resultado. Falha de envio nunca derruba a designação.
+   */
+  async function notifyRevealed(wsId, session, slotCodes) {
+    const slots = session?.slots || {};
+    const title = session?.title || session?.templateSnapshot?.name || 'Oráculo';
+    await Promise.all(
+      (slotCodes || []).map(async (slotCode) => {
+        const slot = slots[slotCode];
+        if (!slot || slot.status !== 'revealed' || !isId(slot.linkedUid)) return;
+        try {
+          const name = slot.createdCharacterName || 'Agente';
+          const result = await sendToUser(slot.linkedUid, {
+            title: 'ORÁCULO',
+            body: `${name}: sua ficha em "${title}" foi designada. Toque para ver o resultado.`,
+            category: 'oracle',
+            data: { screen: 'oracle', slotCode, wsId },
+            collapseId: `oracle-${slotCode}`,
+          });
+          await logPush(wsId, {
+            kind: 'auto',
+            category: 'oracle',
+            title: 'ORÁCULO',
+            campaignId: session.campaignId || null,
+            recipients: 1,
+            sent: result.sent,
+            failed: result.failed,
+            skipped: result.skipped,
+            targetUid: slot.linkedUid,
+          });
+        } catch (err) {
+          console.error('[oracle] push da designação falhou:', wsId, slotCode, err);
+        }
+      }),
+    );
   }
 
   /**
@@ -431,6 +512,9 @@ function createOracleFunctions(deps) {
     if (slot.status === 'pending' && isSessionExpired(session)) {
       return { found: false, reason: 'expired' };
     }
+    if (slot.status === 'disqualified') {
+      return { found: false, reason: 'disqualified' };
+    }
 
     const uid = request.auth.uid;
     if (slot.status !== 'pending' && slot.linkedUid && slot.linkedUid !== uid && entry.wsId !== uid) {
@@ -494,6 +578,11 @@ function createOracleFunctions(deps) {
       const currentSlot = slots[slotCode];
       if (!currentSlot) {
         throw new HttpsError('not-found', 'Vaga não encontrada nesta sessão.');
+      }
+      if (currentSlot.status === 'disqualified') {
+        throw new HttpsError('permission-denied', 'Esta vaga foi encerrada pelo mestre.', {
+          reason: 'slot-disqualified',
+        });
       }
       if (currentSlot.locked || currentSlot.status !== 'pending') {
         throw new HttpsError('already-exists', 'Esta vaga já foi preenchida e bloqueada.');
@@ -593,6 +682,7 @@ function createOracleFunctions(deps) {
       let resolved = Boolean(session.resolved);
       let resolutionMetrics = session.resolutionMetrics || null;
       let resolvedAt = session.resolvedAt || null;
+      let autoRevealed = [];
 
       if (session.mode === 'instant' || resolved) {
         let pick;
@@ -680,7 +770,7 @@ function createOracleFunctions(deps) {
           }),
         );
 
-        const allSlotsList = Object.values(slots);
+        const allSlotsList = activeSlots(slots);
         const allSubmitted =
           allSlotsList.length > 0 && allSlotsList.every((s) => s.status === 'submitted');
 
@@ -705,6 +795,8 @@ function createOracleFunctions(deps) {
               isUnexpectedAssignment: assigned.isUnexpectedAssignment,
             });
           }
+          // Quem acabou de enviar já está na tela do resultado; os outros recebem aviso.
+          autoRevealed = Object.keys(batchResult.assignments).filter((sc) => sc !== slotCode);
 
           availablePool = template.sheets
             .map((s) => s.id)
@@ -746,8 +838,14 @@ function createOracleFunctions(deps) {
         ...session,
         ...updatePayload,
         slotCode,
+        notifyWsId: wsId,
+        autoRevealed,
       };
     }).catch((err) => rethrowAfterCodeMiss(db, request, err));
+
+    if (updatedSession.autoRevealed.length > 0) {
+      await notifyRevealed(updatedSession.notifyWsId, updatedSession, updatedSession.autoRevealed);
+    }
 
     return buildPublicSlotPayload(updatedSession, updatedSession.slotCode);
   });
@@ -911,8 +1009,12 @@ function createOracleFunctions(deps) {
         metrics: batchResult.metrics,
         tieBreakAudit: batchResult.tieBreakAudit,
         campaignId: session.campaignId || null,
+        notifySession: { ...session, slots },
+        revealedCodes: Object.keys(batchResult.assignments),
       };
     });
+
+    await notifyRevealed(wsId, outcome.notifySession, outcome.revealedCodes);
 
     await workspaceLog(wsId, {
       category: 'admin',
@@ -972,7 +1074,20 @@ function createOracleFunctions(deps) {
         availablePool.push(target.assignedSheetId);
       }
 
-      slots[slotCode] = createEmptySlot(slotCode, target.label);
+      // O reset nunca apaga respostas: a tentativa anterior vai para previousAttempts.
+      const previousAttempts = Array.isArray(target.previousAttempts) ? [...target.previousAttempts] : [];
+      if (hasAnswers(target)) {
+        previousAttempts.push(
+          snapshotAttempt(target, { archivedAt: new Date().toISOString(), archivedBy: request.auth.uid, archivedReason: 'reset' }),
+        );
+      }
+      slots[slotCode] = {
+        ...createEmptySlot(slotCode, target.label),
+        ...(previousAttempts.length ? { previousAttempts: previousAttempts.slice(-MAX_PREVIOUS_ATTEMPTS) } : {}),
+        ...(Array.isArray(target.disqualificationHistory)
+          ? { disqualificationHistory: target.disqualificationHistory }
+          : {}),
+      };
 
       const auditLog = Array.isArray(session.auditLog) ? [...session.auditLog] : [];
       auditLog.push(
@@ -1041,7 +1156,7 @@ function createOracleFunctions(deps) {
       const slots = { ...(session.slots || {}) };
       const maxSlots = session.templateSnapshot?.sheets?.length || 0;
 
-      if (Object.keys(slots).length >= maxSlots) {
+      if (activeSlots(slots).length >= maxSlots) {
         throw new HttpsError(
           'failed-precondition',
           `Limite máximo de ${maxSlots} vagas atingido (1 ficha única por jogador).`,
@@ -1061,7 +1176,7 @@ function createOracleFunctions(deps) {
         sessionRef,
         stripUndefined({
           slots,
-          maxPlayers: Object.keys(slots).length,
+          maxPlayers: activeSlots(slots).length,
           auditLog: auditLog.slice(-150),
           version: Number(session.version || 0) + 1,
           updatedAt: FieldValue.serverTimestamp(),
@@ -1076,6 +1191,268 @@ function createOracleFunctions(deps) {
     });
 
     return { success: true, slotCode: newCode };
+  });
+
+  function assertSessionAccess(access, session) {
+    if (session.campaignId && !accessCoversCampaign(access, session.campaignId)) {
+      throw new HttpsError('permission-denied', 'Sem permissão para esta sessão.');
+    }
+    if (!session.campaignId && access.role !== 'owner') {
+      throw new HttpsError('permission-denied', 'Apenas o dono da pasta pode gerenciar sessões globais.');
+    }
+  }
+
+  function readSlotRequest(request) {
+    const { wsId, sessionId, slotCode: rawCode } = request.data || {};
+    requireId(wsId, 'wsId');
+    requireId(sessionId, 'sessionId');
+    const slotCode = normalizeSlotCode(rawCode);
+    if (!slotCode) {
+      throw new HttpsError('invalid-argument', 'slotCode inválido.');
+    }
+    return { wsId, sessionId, slotCode };
+  }
+
+  /**
+   * Mestre desqualifica uma vaga. Todas as respostas ficam guardadas na vaga; a ficha
+   * designada volta ao pool, o código para de abrir o questionário e o agente criado
+   * pela vaga é arquivado (sem apagar progresso). Reversível com oracleReinstateSlot.
+   */
+  const oracleDisqualifySlot = onCall({ region: REGION }, async (request) => {
+    const { wsId, sessionId, slotCode } = readSlotRequest(request);
+    const rawReason = request.data?.reason;
+    const reason = typeof rawReason === 'string' ? rawReason.trim().slice(0, 500) : '';
+    const access = await assertGm(request, wsId);
+    const db = getFirestore();
+    const sessionRef = db.doc(`workspaces/${wsId}/oracleSessions/${sessionId}`);
+
+    const outcome = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(sessionRef);
+      if (!snap.exists) throw new HttpsError('not-found', 'Sessão não encontrada.');
+      const session = snap.data() || {};
+      assertSessionAccess(access, session);
+
+      const slots = { ...(session.slots || {}) };
+      const target = slots[slotCode];
+      if (!target) throw new HttpsError('not-found', 'Vaga não encontrada.');
+      if (target.status === 'disqualified') {
+        throw new HttpsError('failed-precondition', 'Esta vaga já está desqualificada.');
+      }
+
+      let charRef = null;
+      if (isId(target.linkedUid) && isId(target.createdCharacterId)) {
+        const ref = db.doc(`users/${target.linkedUid}/characters/${target.createdCharacterId}`);
+        const charSnap = await tx.get(ref);
+        if (charSnap.exists && charSnap.data()?.workspaceId === wsId && !charSnap.data()?.archived) {
+          charRef = ref;
+        }
+      }
+
+      const template = session.templateSnapshot || {};
+      const previousSheetId = target.assignedSheetId || null;
+      const availablePool = Array.isArray(session.availablePool) ? [...session.availablePool] : [];
+      if (previousSheetId && !availablePool.includes(previousSheetId)) {
+        availablePool.push(previousSheetId);
+      }
+
+      const nowIso = new Date().toISOString();
+      slots[slotCode] = stripUndefined({
+        ...target,
+        status: 'disqualified',
+        locked: true,
+        assignedSheetId: null,
+        disqualification: {
+          at: nowIso,
+          byUid: request.auth.uid,
+          reason: reason || null,
+          previousStatus: target.status || 'pending',
+          previousSheetId,
+          previousAffinityScore: target.affinityScore ?? null,
+          previousIsUnexpected: Boolean(target.isUnexpectedAssignment),
+          characterArchived: Boolean(charRef),
+        },
+      });
+
+      const auditLog = Array.isArray(session.auditLog) ? [...session.auditLog] : [];
+      auditLog.push(
+        makeAudit(
+          'slot_disqualified',
+          `Vaga ${slotCode} desqualificada pelo mestre${reason ? `: ${reason}` : '.'}`,
+          { slotCode, actorUid: request.auth.uid },
+        ),
+      );
+
+      const update = {
+        slots,
+        availablePool,
+        auditLog: auditLog.slice(-150),
+        version: Number(session.version || 0) + 1,
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (session.mode === 'batch' && session.resolved) {
+        update.resolutionMetrics = computeRevealedMetrics(slots, template);
+      }
+      tx.update(sessionRef, stripUndefined(update));
+      if (charRef) {
+        tx.set(charRef, { archived: true, oracleDisqualified: true }, { merge: true });
+      }
+
+      return { campaignId: session.campaignId || null, characterArchived: Boolean(charRef) };
+    });
+
+    await workspaceLog(wsId, {
+      category: 'admin',
+      action: 'oracle_slot_disqualified',
+      campaignId: outcome.campaignId,
+      actorUid: request.auth.uid,
+      details: { sessionId, slotCode },
+    });
+
+    return { success: true, characterArchived: outcome.characterArchived };
+  });
+
+  /**
+   * Mestre desfaz a desqualificação. Vaga sem respostas volta a ficar aberta; vaga
+   * respondida volta à fila do lote ou recebe de novo a ficha anterior (ou outra livre).
+   */
+  const oracleReinstateSlot = onCall({ region: REGION }, async (request) => {
+    const { wsId, sessionId, slotCode } = readSlotRequest(request);
+    const access = await assertGm(request, wsId);
+    const db = getFirestore();
+    const sessionRef = db.doc(`workspaces/${wsId}/oracleSessions/${sessionId}`);
+
+    const outcome = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(sessionRef);
+      if (!snap.exists) throw new HttpsError('not-found', 'Sessão não encontrada.');
+      const session = snap.data() || {};
+      assertSessionAccess(access, session);
+
+      const slots = { ...(session.slots || {}) };
+      const target = slots[slotCode];
+      if (!target) throw new HttpsError('not-found', 'Vaga não encontrada.');
+      if (target.status !== 'disqualified') {
+        throw new HttpsError('failed-precondition', 'Esta vaga não está desqualificada.');
+      }
+      const disq = target.disqualification || {};
+      const template = session.templateSnapshot || {};
+      const maxSlots = Array.isArray(template.sheets) ? template.sheets.length : 0;
+      if (activeSlots(slots).length >= maxSlots) {
+        throw new HttpsError(
+          'failed-precondition',
+          `A sessão já tem ${maxSlots} vagas ativas (1 ficha por jogador). Desqualifique ou reset outra antes.`,
+        );
+      }
+
+      let charRef = null;
+      if (disq.characterArchived && isId(target.linkedUid) && isId(target.createdCharacterId)) {
+        const ref = db.doc(`users/${target.linkedUid}/characters/${target.createdCharacterId}`);
+        const charSnap = await tx.get(ref);
+        if (charSnap.exists && charSnap.data()?.oracleDisqualified) charRef = ref;
+      }
+
+      let availablePool = Array.isArray(session.availablePool) ? [...session.availablePool] : [];
+      const restored = { ...target };
+      const auditLog = Array.isArray(session.auditLog) ? [...session.auditLog] : [];
+      const wasAnswered = Boolean(target.submittedAt) && disq.previousStatus !== 'pending';
+
+      if (!wasAnswered) {
+        restored.status = 'pending';
+        restored.locked = false;
+      } else if (session.mode === 'batch' && !session.resolved) {
+        restored.status = 'submitted';
+        restored.locked = true;
+      } else if (disq.previousSheetId && availablePool.includes(disq.previousSheetId)) {
+        availablePool = availablePool.filter((id) => id !== disq.previousSheetId);
+        restored.status = 'revealed';
+        restored.locked = true;
+        restored.assignedSheetId = disq.previousSheetId;
+        restored.affinityScore = disq.previousAffinityScore ?? target.affinityScore ?? null;
+        restored.isUnexpectedAssignment = Boolean(disq.previousIsUnexpected);
+      } else {
+        let pick;
+        try {
+          pick = resolveInstantAssignment(
+            {
+              slotCode,
+              scores: target.scores,
+              wordHits: target.wordHits,
+              wordPositions: target.wordPositions,
+              selectedWordIds: target.selectedWordIds,
+            },
+            availablePool,
+            template,
+          );
+        } catch (err) {
+          throw new HttpsError('failed-precondition', err.message || 'Não há ficha livre para esta vaga.');
+        }
+        availablePool = pick.remainingPool;
+        restored.status = 'revealed';
+        restored.locked = true;
+        restored.assignedSheetId = pick.sheetId;
+        restored.affinityScore = pick.affinityScore;
+        restored.isUnexpectedAssignment = pick.isUnexpectedAssignment;
+        if (pick.tieBreakAudit) {
+          auditLog.push(
+            makeAudit('tie_break', `Desempate em ${slotCode}: ${pick.tieBreakAudit.reason}`, {
+              slotCode,
+              details: pick.tieBreakAudit,
+            }),
+          );
+        }
+      }
+
+      const history = Array.isArray(target.disqualificationHistory) ? [...target.disqualificationHistory] : [];
+      history.push({ ...disq, reinstatedAt: new Date().toISOString(), reinstatedBy: request.auth.uid });
+      restored.disqualification = null;
+      restored.disqualificationHistory = history.slice(-MAX_PREVIOUS_ATTEMPTS);
+      slots[slotCode] = stripUndefined(restored);
+
+      const sheetName = restored.assignedSheetId
+        ? (template.sheets || []).find((s) => s.id === restored.assignedSheetId)?.name || restored.assignedSheetId
+        : null;
+      auditLog.push(
+        makeAudit(
+          'slot_reinstated',
+          `Vaga ${slotCode} readmitida pelo mestre${sheetName ? ` com "${sheetName}"` : ''}.`,
+          { slotCode, actorUid: request.auth.uid },
+        ),
+      );
+
+      const update = {
+        slots,
+        availablePool,
+        auditLog: auditLog.slice(-150),
+        version: Number(session.version || 0) + 1,
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (session.mode === 'batch' && session.resolved) {
+        update.resolutionMetrics = computeRevealedMetrics(slots, template);
+      }
+      tx.update(sessionRef, stripUndefined(update));
+      if (charRef) {
+        tx.set(charRef, { archived: false, oracleDisqualified: FieldValue.delete() }, { merge: true });
+      }
+
+      return {
+        campaignId: session.campaignId || null,
+        status: restored.status,
+        notifySession: { ...session, slots },
+      };
+    });
+
+    if (outcome.status === 'revealed') {
+      await notifyRevealed(wsId, outcome.notifySession, [slotCode]);
+    }
+
+    await workspaceLog(wsId, {
+      category: 'admin',
+      action: 'oracle_slot_reinstated',
+      campaignId: outcome.campaignId,
+      actorUid: request.auth.uid,
+      details: { sessionId, slotCode },
+    });
+
+    return { success: true, status: outcome.status };
   });
 
   /**
@@ -1120,6 +1497,8 @@ function createOracleFunctions(deps) {
     oracleResolveSession,
     oracleResetSlot,
     oracleAddSlot,
+    oracleDisqualifySlot,
+    oracleReinstateSlot,
     oracleDeleteSession,
   };
 }

@@ -8,6 +8,16 @@ const fft = require('firebase-functions-test')({ projectId: process.env.GCLOUD_P
 const fns = require('../index.js');
 const { getFirestore } = require('firebase-admin/firestore');
 const engine = require('../oracleEngine.js');
+const push = require('../push.js');
+
+let sentPushes = [];
+push.setMessagingForTests(() => ({
+  sendEach: async (messages) => {
+    sentPushes.push(...messages);
+    const responses = messages.map(() => ({ success: true }));
+    return { responses, successCount: responses.length, failureCount: 0 };
+  },
+}));
 
 const db = getFirestore();
 const A = 'ownerA';
@@ -500,6 +510,219 @@ describe('oracle Cloud Functions (emulador)', () => {
     await call(fns.oracleDeleteSession, A, { wsId: A, sessionId: created.sessionId });
     const afterDel = await call(fns.oracleGetSlot, 'player_1', { slotCode: created.slotCodes[0] });
     assert.equal(afterDel.found, false);
+  });
+
+  test('desqualificar e readmitir vaga sem perder respostas', async () => {
+    const tpl = makeSampleTemplate(3);
+    const created = await call(fns.oracleCreateSession, A, {
+      wsId: A,
+      campaignId: 'X',
+      templateData: tpl,
+      title: 'Mesa com corte',
+      mode: 'batch',
+      slotCount: 3,
+      autoResolve: true,
+    });
+    const { sessionId } = created;
+    const [codeA, codeB, codeC] = created.slotCodes;
+    const sessionRef = db.doc(`workspaces/${A}/oracleSessions/${sessionId}`);
+
+    const resA = await call(fns.oracleSubmitSlot, 'player_alice', {
+      slotCode: codeA,
+      intakeData: { nome_participante: 'Alice' },
+      answers: { q1: 'q1_o1', q2: 'q2_o2' },
+      selectedWordIds: ['w_1_a', 'w_2_a', 'w_3_a', 'w_2_b'],
+    });
+    await call(fns.oracleSubmitSlot, 'player_bruno', {
+      slotCode: codeB,
+      intakeData: { nome_participante: 'Bruno' },
+      answers: { q1: 'q1_o1', q2: 'q2_o1' },
+      selectedWordIds: ['w_1_a', 'w_1_b', 'w_1_c', 'w_2_a'],
+    });
+
+    // Jogador e co-mestre de outra campanha não desqualificam
+    await expectCode(
+      call(fns.oracleDisqualifySlot, PLAYER, { wsId: A, sessionId, slotCode: codeA }),
+      'permission-denied',
+    );
+
+    const disq = await call(fns.oracleDisqualifySlot, A, {
+      wsId: A,
+      sessionId,
+      slotCode: codeA,
+      reason: 'Respostas de brincadeira',
+    });
+    assert.equal(disq.characterArchived, true);
+
+    let session = (await sessionRef.get()).data();
+    const slotA = session.slots[codeA];
+    assert.equal(slotA.status, 'disqualified');
+    assert.deepEqual(slotA.answers, { q1: 'q1_o1', q2: 'q2_o2' });
+    assert.equal(slotA.intakeData.nome_participante, 'Alice');
+    assert.equal(slotA.selectedWordIds.length, 4);
+    assert.equal(slotA.disqualification.reason, 'Respostas de brincadeira');
+    assert.equal(slotA.disqualification.previousStatus, 'submitted');
+    const charA = (await db.doc(`users/player_alice/characters/${resA.createdCharacterId}`).get()).data();
+    assert.equal(charA.archived, true);
+
+    // Código desqualificado não abre nem aceita envio
+    const viewA = await call(fns.oracleGetSlot, 'player_alice', { slotCode: codeA });
+    assert.equal(viewA.found, false);
+    assert.equal(viewA.reason, 'disqualified');
+    await expectCode(
+      call(fns.oracleSubmitSlot, 'player_alice', {
+        slotCode: codeA,
+        intakeData: { nome_participante: 'Alice' },
+        answers: { q1: 'q1_o1', q2: 'q2_o1' },
+        selectedWordIds: ['w_1_a', 'w_2_a', 'w_3_a', 'w_2_b'],
+      }),
+      'permission-denied',
+    );
+
+    // Com A fora, o envio de C fecha a mesa e dispara a designação automática
+    const resC = await call(fns.oracleSubmitSlot, 'player_clara', {
+      slotCode: codeC,
+      intakeData: { nome_participante: 'Clara' },
+      answers: { q1: 'q1_o3', q2: 'q2_o3' },
+      selectedWordIds: ['w_3_a', 'w_3_b', 'w_3_c', 'w_2_a'],
+    });
+    assert.equal(resC.status, 'revealed');
+    assert.equal(resC.totalSlots, 2);
+    assert.equal(resC.tableProgress.length, 2);
+    session = (await sessionRef.get()).data();
+    assert.equal(session.resolved, true);
+    assert.equal(session.availablePool.length, 1);
+
+    // Readmitir depois do lote: recebe a ficha que sobrou, respostas intactas, agente volta
+    const back = await call(fns.oracleReinstateSlot, A, { wsId: A, sessionId, slotCode: codeA });
+    assert.equal(back.status, 'revealed');
+    session = (await sessionRef.get()).data();
+    assert.equal(session.availablePool.length, 0);
+    assert.equal(session.slots[codeA].disqualification, null);
+    assert.equal(session.slots[codeA].disqualificationHistory.length, 1);
+    assert.deepEqual(session.slots[codeA].answers, { q1: 'q1_o1', q2: 'q2_o2' });
+    const charBack = (await db.doc(`users/player_alice/characters/${resA.createdCharacterId}`).get()).data();
+    assert.equal(charBack.archived, false);
+    assert.equal(charBack.oracleDisqualified, undefined);
+
+    // Desqualificar vaga revelada devolve a ficha ao pool
+    const sheetB = session.slots[codeB].assignedSheetId;
+    await call(fns.oracleDisqualifySlot, A, { wsId: A, sessionId, slotCode: codeB });
+    session = (await sessionRef.get()).data();
+    assert.deepEqual(session.availablePool, [sheetB]);
+    assert.equal(session.slots[codeB].disqualification.previousSheetId, sheetB);
+    assert.equal(session.slots[codeB].assignedSheetId, null);
+    await expectCode(
+      call(fns.oracleDisqualifySlot, A, { wsId: A, sessionId, slotCode: codeB }),
+      'failed-precondition',
+    );
+    // Readmitida, recupera a mesma ficha
+    await call(fns.oracleReinstateSlot, A, { wsId: A, sessionId, slotCode: codeB });
+    session = (await sessionRef.get()).data();
+    assert.equal(session.slots[codeB].assignedSheetId, sheetB);
+  });
+
+  test('designação avisa por push quem não estava na tela e a vaga mostra as próprias respostas', async () => {
+    sentPushes = [];
+    await db.doc('users/player_ana/devices/d1').set({ token: 'tok-ana', enabled: true, badge: 0 });
+    await db.doc('users/player_beto/devices/d1').set({ token: 'tok-beto', enabled: true, badge: 0 });
+    const tpl = makeSampleTemplate(2);
+    const created = await call(fns.oracleCreateSession, A, {
+      wsId: A, campaignId: 'X', templateData: tpl, title: 'Mesa Aviso', mode: 'batch', slotCount: 2, autoResolve: true,
+    });
+    const [codeA, codeB] = created.slotCodes;
+    const sub = await call(fns.oracleSubmitSlot, 'player_ana', {
+      slotCode: codeA,
+      intakeData: { nome_participante: 'Ana' },
+      answers: { q1: 'q1_o1', q2: 'q2_o2' },
+      selectedWordIds: ['w_1_a', 'w_2_a', 'w_1_b', 'w_2_b'],
+    });
+    // Enviada, ainda esperando: vê o que respondeu, sem gabarito
+    assert.equal(sub.status, 'submitted');
+    assert.deepEqual(sub.myAnswers.map((a) => a.answer), ['Opção 1', 'Escolha 2']);
+    assert.deepEqual(sub.mySelectedWords, ['Palavra 1A', 'Palavra 2A', 'Palavra 1B', 'Palavra 2B']);
+    assert.equal(JSON.stringify(sub).includes('primary'), false);
+    assert.equal(sentPushes.length, 0);
+
+    // Beto fecha a mesa: só Ana (fora da tela) recebe o aviso
+    const resB = await call(fns.oracleSubmitSlot, 'player_beto', {
+      slotCode: codeB,
+      intakeData: { nome_participante: 'Beto' },
+      answers: { q1: 'q1_o2', q2: 'q2_o2' },
+      selectedWordIds: ['w_2_a', 'w_2_b', 'w_2_c', 'w_1_a'],
+    });
+    assert.equal(resB.status, 'revealed');
+    assert.equal(resB.myAnswers.length, 2);
+    assert.equal(sentPushes.length, 1);
+    assert.equal(sentPushes[0].token, 'tok-ana');
+    assert.equal(sentPushes[0].data.screen, 'oracle');
+    assert.equal(sentPushes[0].data.slotCode, codeA);
+    assert.equal(sentPushes[0].data.category, 'oracle');
+    assert.match(sentPushes[0].notification.body, /^Ana: sua ficha em "Mesa Aviso" foi designada/);
+
+    // Preferência do Oráculo desligada bloqueia o aviso na readmissão
+    await db.doc('users/player_ana').set({ notificationPrefs: { oracle: false } }, { merge: true });
+    await call(fns.oracleDisqualifySlot, A, { wsId: A, sessionId: created.sessionId, slotCode: codeA });
+    sentPushes = [];
+    await call(fns.oracleReinstateSlot, A, { wsId: A, sessionId: created.sessionId, slotCode: codeA });
+    assert.equal(sentPushes.length, 0);
+    await db.doc('users/player_ana').set({ notificationPrefs: { oracle: true } }, { merge: true });
+    await call(fns.oracleDisqualifySlot, A, { wsId: A, sessionId: created.sessionId, slotCode: codeA });
+    await call(fns.oracleReinstateSlot, A, { wsId: A, sessionId: created.sessionId, slotCode: codeA });
+    assert.equal(sentPushes.length, 1);
+    assert.equal(sentPushes[0].data.slotCode, codeA);
+  });
+
+  test('designação disparada pelo mestre avisa todos os jogadores', async () => {
+    sentPushes = [];
+    await db.doc('users/player_caio/devices/d1').set({ token: 'tok-caio', enabled: true, badge: 0 });
+    await db.doc('users/player_duda/devices/d1').set({ token: 'tok-duda', enabled: true, badge: 0 });
+    const tpl = makeSampleTemplate(3);
+    const created = await call(fns.oracleCreateSession, A, {
+      wsId: A, campaignId: 'X', templateData: tpl, title: 'Mesa Manual', mode: 'batch', slotCount: 3, autoResolve: false,
+    });
+    for (const [i, who] of [['0', 'player_caio'], ['1', 'player_duda']]) {
+      await call(fns.oracleSubmitSlot, who, {
+        slotCode: created.slotCodes[Number(i)],
+        intakeData: { nome_participante: who },
+        answers: { q1: 'q1_o1', q2: 'q2_o1' },
+        selectedWordIds: ['w_1_a', 'w_2_a', 'w_3_a', 'w_1_b'],
+      });
+    }
+    assert.equal(sentPushes.length, 0);
+    await call(fns.oracleResolveSession, A, { wsId: A, sessionId: created.sessionId });
+    assert.deepEqual(sentPushes.map((m) => m.token).sort(), ['tok-caio', 'tok-duda']);
+    const log = await db.collection(`workspaces/${A}/pushLog`).where('category', '==', 'oracle').get();
+    assert.equal(log.size, 2);
+  });
+
+  test('reset guarda as respostas anteriores em previousAttempts', async () => {
+    const tpl = makeSampleTemplate(2);
+    const created = await call(fns.oracleCreateSession, A, {
+      wsId: A,
+      campaignId: 'X',
+      templateData: tpl,
+      title: 'Reset seguro',
+      mode: 'instant',
+      slotCount: 2,
+    });
+    const [code] = created.slotCodes;
+    await call(fns.oracleSubmitSlot, 'player_dani', {
+      slotCode: code,
+      intakeData: { nome_participante: 'Dani' },
+      answers: { q1: 'q1_o2', q2: 'q2_o2' },
+      selectedWordIds: ['w_2_a', 'w_2_b', 'w_1_a', 'w_2_c'],
+    });
+    await call(fns.oracleDisqualifySlot, A, { wsId: A, sessionId: created.sessionId, slotCode: code });
+    await call(fns.oracleResetSlot, A, { wsId: A, sessionId: created.sessionId, slotCode: code });
+    const slot = (await db.doc(`workspaces/${A}/oracleSessions/${created.sessionId}`).get()).data().slots[code];
+    assert.equal(slot.status, 'pending');
+    assert.equal(slot.answers, null);
+    assert.equal(slot.previousAttempts.length, 1);
+    assert.deepEqual(slot.previousAttempts[0].answers, { q1: 'q1_o2', q2: 'q2_o2' });
+    assert.equal(slot.previousAttempts[0].intakeData.nome_participante, 'Dani');
+    assert.equal(slot.previousAttempts[0].status, 'disqualified');
+    assert.equal(slot.previousAttempts[0].archivedReason, 'reset');
   });
 
   test('segurança: código de 8 caracteres, limite de erros e prazo sem perder fichas enviadas', async () => {

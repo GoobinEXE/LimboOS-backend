@@ -520,7 +520,7 @@ service cloud.firestore {
       function notificationPrefsOk() {
         let prefs = request.resource.data.get('notificationPrefs', {});
         return prefs is map
-          && prefs.keys().hasOnly(['intel', 'sms', 'achievements', 'gm', 'reminders']);
+          && prefs.keys().hasOnly(['intel', 'sms', 'achievements', 'gm', 'reminders', 'oracle']);
       }
 
       // Aparelhos para push. badge só volta a zero pelo cliente; quem soma é a Function.

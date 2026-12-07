@@ -556,6 +556,8 @@ describe('push: aparelhos, preferências e histórico', () => {
     assertFails(setDoc(doc(db(PLAYER), path), { ...device, extra: 1 })));
   test('jogador grava as próprias preferências', () =>
     assertSucceeds(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { notificationPrefs: { intel: false } })));
+  test('jogador desliga o aviso do Oráculo', () =>
+    assertSucceeds(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { notificationPrefs: { oracle: false } })));
   test('categoria desconhecida é recusada', () =>
     assertFails(updateDoc(doc(db(PLAYER), `users/${PLAYER}`), { notificationPrefs: { spam: true } })));
   test('mestre não grava preferências do jogador', () =>

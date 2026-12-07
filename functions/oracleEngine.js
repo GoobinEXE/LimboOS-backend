@@ -1441,6 +1441,25 @@ function resolveCharacterNameFromIntake(intakeData, intakeFields, fallbackName =
   return cleanFallback.slice(0, 60);
 }
 
+/**
+ * O que o próprio jogador respondeu, para a tela do resultado. Só texto de pergunta,
+ * opção escolhida e palavras: nunca pesos, fichas ligadas às opções ou gabarito.
+ */
+function buildOwnAnswers(slot, template) {
+  const answers = slot.answers && typeof slot.answers === 'object' ? slot.answers : {};
+  const myAnswers = (template.questions || [])
+    .filter((q) => typeof answers[q.id] === 'string')
+    .map((q) => {
+      const opt = (q.options || []).find((o) => o.id === answers[q.id]);
+      return { questionId: q.id, prompt: q.prompt || '', answer: opt ? opt.text || '' : '' };
+    });
+  const wordLabel = new Map((template.syncWords || []).map((w) => [w.id, w.label || w.id]));
+  const mySelectedWords = (Array.isArray(slot.selectedWordIds) ? slot.selectedWordIds : [])
+    .map((id) => wordLabel.get(id))
+    .filter(Boolean);
+  return { myAnswers, mySelectedWords };
+}
+
 function buildPublicSlotPayload(session, slotCode) {
   if (
     !session ||
@@ -1455,13 +1474,19 @@ function buildPublicSlotPayload(session, slotCode) {
   if (!slot || typeof slot !== 'object') {
     return { found: false };
   }
+  if (slot.status === 'disqualified') {
+    return { found: false, reason: 'disqualified' };
+  }
 
   const template = session.templateSnapshot || {};
   const intakeFields = Array.isArray(template.intakeFields) ? template.intakeFields : [];
   const sheetsList = Array.isArray(template.sheets) ? template.sheets : [];
   const sheetNameById = new Map(sheetsList.map((s) => [s.id, s.name || s.id]));
 
-  const allSlots = Object.values(session.slots || {}).filter((s) => s && typeof s === 'object');
+  // Vagas desqualificadas somem do painel público e da contagem.
+  const allSlots = Object.values(session.slots || {}).filter(
+    (s) => s && typeof s === 'object' && s.status !== 'disqualified',
+  );
   const submittedCount = allSlots.filter(
     (s) => s.status === 'submitted' || s.status === 'revealed',
   ).length;
@@ -1571,6 +1596,7 @@ function buildPublicSlotPayload(session, slotCode) {
         : [];
     return {
       ...base,
+      ...buildOwnAnswers(slot, template),
       sheet,
       sharedDocument,
       affinityScore: round4(slot.affinityScore ?? 0),
@@ -1580,6 +1606,10 @@ function buildPublicSlotPayload(session, slotCode) {
       customFlavor: slot.customFlavor || {},
       matchedPairs: assignedMatchedPairs,
     };
+  }
+
+  if (slot.status === 'submitted') {
+    return { ...base, ...buildOwnAnswers(slot, template) };
   }
 
   return base;

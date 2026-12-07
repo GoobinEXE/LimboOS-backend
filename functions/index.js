@@ -1510,7 +1510,9 @@ exports.pushOnIntelGranted = onDocumentCreated(
   async (event) => {
     const data = event.data?.data();
     // movedFromUid: cópia feita ao mover o agente de conta, não é entrega nova.
-    if (!data || data.source !== 'admin' || !isId(data.workspaceId) || data.movedFromUid) return;
+    // Toda entrega avisa: com o app em primeiro plano o sistema não mostra banner, e o
+    // app descarta o toast do que o próprio jogador desbloqueou (source 'player').
+    if (!data || !isId(data.workspaceId) || data.movedFromUid) return;
     const { uid, characterId, intelId } = event.params;
     const typeLabel = INTEL_TYPE_LABEL[data.type];
     await pushDelivery({
@@ -1520,7 +1522,7 @@ exports.pushOnIntelGranted = onDocumentCreated(
       category: 'intel',
       title: 'TRANSMISSÃO RECEBIDA',
       body: `novo arquivo${typeLabel ? ` ${typeLabel}` : ''} no seu terminal.`,
-      data: { intelId },
+      data: { intelId, source: data.source === 'admin' ? 'admin' : 'player' },
     });
   },
 );
@@ -1529,7 +1531,7 @@ exports.pushOnAchievementGranted = onDocumentCreated(
   { document: 'users/{uid}/characters/{characterId}/achievements/{achievementId}', region: REGION },
   async (event) => {
     const data = event.data?.data();
-    if (!data || data.source !== 'admin' || !isId(data.workspaceId) || data.movedFromUid) return;
+    if (!data || !isId(data.workspaceId) || data.movedFromUid) return;
     const { uid, characterId } = event.params;
     await pushDelivery({
       uid,
@@ -1538,7 +1540,7 @@ exports.pushOnAchievementGranted = onDocumentCreated(
       category: 'achievements',
       title: 'CONDECORAÇÃO REGISTRADA',
       body: 'nova conquista no seu dossiê.',
-      data: { achievementId: data.achievementId },
+      data: { achievementId: data.achievementId, source: data.source === 'admin' ? 'admin' : 'player' },
     });
   },
 );
